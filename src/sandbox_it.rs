@@ -73,6 +73,18 @@ const BASELINE_RUNTIME_READ_PATHS: &[&str] = &[
     "/proc",
 ];
 
+// Include runtime linker and shared-library paths (`/lib*`, `/usr/lib*`) so Landlock ABI v1-v6
+// permits `PT_INTERP` (`ld-linux`) and shared library `mmap(PROT_EXEC)` during child `execve`.
+const BASELINE_RUNTIME_EXEC_PATHS: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+    "/usr/lib",
+    "/usr/lib64",
+    "/lib",
+    "/lib64",
+];
+
 const DEFAULT_CANARY_READ_PREFIXES: &[&str] =
     &["/etc/mu-cd-canary/tls", "/etc/mu-cd-canary/tokens"];
 
@@ -1079,11 +1091,10 @@ fn resolve_host_ceiling(
     push_unique_clean(&mut allowed_write_prefixes, sandbox_tmp);
     push_unique_clean(&mut allowed_write_prefixes, canon_work);
 
-    let mut allowed_exec_prefixes = vec![
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
+    let mut allowed_exec_prefixes: Vec<PathBuf> = BASELINE_RUNTIME_EXEC_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
     push_unique_clean(&mut allowed_exec_prefixes, canon_work);
     push_unique_clean(&mut allowed_exec_prefixes, work_dir);
 
@@ -1201,7 +1212,7 @@ fn build_profile_and_task(
     push_unique_clean(&mut write_paths, sandbox_tmp);
 
     let mut exec_paths = Vec::new();
-    for exec_default in ["/usr/bin", "/bin", "/usr/local/bin"] {
+    for exec_default in BASELINE_RUNTIME_EXEC_PATHS {
         let p = Path::new(exec_default);
         if is_covered_by_prefixes(p, &ceiling.allowed_exec_prefixes) {
             push_unique_clean(&mut exec_paths, p);
@@ -1452,11 +1463,10 @@ pub(crate) fn build_self_upgrade_version_plan(
     push_unique_clean(&mut read_paths, &parent_dir);
 
     let write_paths = vec![PathBuf::from("/tmp")];
-    let mut exec_paths = vec![
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
+    let mut exec_paths: Vec<PathBuf> = BASELINE_RUNTIME_EXEC_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
     push_unique_clean(&mut exec_paths, &parent_dir);
 
     let ceiling = HostCeilingConfig {
@@ -3241,5 +3251,37 @@ Max locked memory         8388608              8388608              bytes
         assert_eq!(fs::read(&staged).unwrap(), b"test-key-material");
         let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o440);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_default_child_exec_paths_include_runtime_linker_libs() {
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("mu-cd-agent");
+        fs::write(&bin, b"#!/bin/sh\necho mu-cd-agent 0.1.1\n").unwrap();
+        ensure_dir_mode(&bin, 0o755).unwrap();
+
+        let argv = vec![bin.as_os_str().to_os_string()];
+        let (policy, _) =
+            build_it_sandbox_plan(dir.path(), &argv, &ItSandboxConfig::default()).unwrap();
+        for required in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
+            assert!(
+                policy.exec_paths.iter().any(|p| p == Path::new(required)),
+                "IT exec_paths must contain {required}, got {:?}",
+                policy.exec_paths
+            );
+        }
+
+        let (_sandbox, upgrade_plan) = build_self_upgrade_version_plan(&bin).unwrap();
+        for required in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
+            assert!(
+                upgrade_plan
+                    .landlock_rules
+                    .iter()
+                    .any(|r| r.path == Path::new(required)
+                        && (r.access_mask & mu_ci_isolation::ACCESS_EXECUTE) != 0),
+                "Self-upgrade Landlock plan must grant execute on {required}"
+            );
+        }
     }
 }

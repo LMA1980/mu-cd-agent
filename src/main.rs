@@ -96,6 +96,7 @@ fn build_agent_daemon_sandbox_spec(
         PathBuf::from("/lib"),
         PathBuf::from("/lib64"),
         PathBuf::from("/usr/lib"),
+        PathBuf::from("/usr/lib64"),
         PathBuf::from("/srv/mucd"),
         PathBuf::from("/srv/muconde"),
     ];
