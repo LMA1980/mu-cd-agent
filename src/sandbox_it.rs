@@ -1667,6 +1667,47 @@ fn prepare_drop_uid_gid_paths(
     })
 }
 
+/// Parses the hard `Max locked memory` byte ceiling from Linux `/proc/self/limits`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_limits_hard_memlock_bytes(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Max locked memory") {
+            let mut cols = rest.split_whitespace();
+            let _soft = cols.next()?;
+            let hard = cols.next()?;
+            if hard.eq_ignore_ascii_case("unlimited") {
+                return None;
+            }
+            return hard.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn attenuate_plan_for_unprivileged_rlimit(plan: &SandboxExecutionPlan) -> SandboxExecutionPlan {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let is_unprivileged = fs::metadata("/proc/self")
+            .map(|m| m.uid() != 0)
+            .unwrap_or(false);
+        if is_unprivileged {
+            if let Ok(limits) = fs::read_to_string("/proc/self/limits") {
+                if let Some(hard_bytes) = parse_proc_limits_hard_memlock_bytes(&limits) {
+                    if hard_bytes >= 1024 && hard_bytes < plan.memlock_bytes {
+                        let mut clamped = plan.clone();
+                        // Align down to 1 KiB boundary because KernelSandbox converts bytes / 1024.
+                        clamped.memlock_bytes = (hard_bytes / 1024) * 1024;
+                        return clamped;
+                    }
+                }
+            }
+        }
+    }
+    plan.clone()
+}
+
 /// Prepares and runs a child command via `KernelSandbox::prepare_std_command` + `CgroupV2Isolator`,
 /// enforcing `cgroup.kill` and cgroup directory cleanup on both completion and timeout.
 pub(crate) async fn run_prepared_sandbox_command(
@@ -1680,13 +1721,14 @@ pub(crate) async fn run_prepared_sandbox_command(
         ));
     }
 
-    let mut std_cmd = std::process::Command::new(&plan.argv[0]);
-    std_cmd.args(&plan.argv[1..]);
+    let effective_plan = attenuate_plan_for_unprivileged_rlimit(plan);
+    let mut std_cmd = std::process::Command::new(&effective_plan.argv[0]);
+    std_cmd.args(&effective_plan.argv[1..]);
 
     let mut cgroup_lease = sandbox
         .prepare_std_command(
             &mut std_cmd,
-            plan,
+            &effective_plan,
             CgroupEnforcementMode::BestEffortWithRlimitFallback,
         )
         .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
@@ -2483,6 +2525,17 @@ profiles:
 
         let dir = exec_tempdir();
         let work_canon = fs::canonicalize(dir.path()).unwrap();
+        let canary_root = exec_tempdir();
+        let canary_canon = fs::canonicalize(canary_root.path()).unwrap();
+        let canary_tls_dir = canary_canon.join("tls");
+        let canary_tok_dir = canary_canon.join("tokens");
+        fs::create_dir_all(&canary_tls_dir).unwrap();
+        fs::create_dir_all(&canary_tok_dir).unwrap();
+        let ca_mount = canary_tls_dir.join("ca.crt");
+        let tok_mount = canary_tok_dir.join("cd-readonly.token");
+        fs::write(&ca_mount, b"dummy-ca").unwrap();
+        fs::write(&tok_mount, b"dummy-token").unwrap();
+
         let argv = vec![OsString::from("/bin/true")];
 
         let ceiling_path = dir.path().join("ceiling.yml");
@@ -2501,8 +2554,8 @@ allowed_read_prefixes:
   - /etc/ssl
   - /etc/hosts
   - /etc/resolv.conf
-  - /etc/mu-cd-canary/tls
-  - /etc/mu-cd-canary/tokens
+  - {canary_tls}
+  - {canary_tok}
   - {work}
 allowed_write_prefixes:
   - /tmp
@@ -2521,6 +2574,8 @@ max_memory_mb: 4096
 max_pids: 512
 allow_spacemit_ai_thread: false
 "#,
+                canary_tls = canary_tls_dir.display(),
+                canary_tok = canary_tok_dir.display(),
                 work = work_canon.display()
             ),
         )
@@ -2542,8 +2597,8 @@ profiles:
       - /etc/ssl
       - /etc/hosts
       - /etc/resolv.conf
-      - /etc/mu-cd-canary/tls
-      - /etc/mu-cd-canary/tokens
+      - {canary_tls}
+      - {canary_tok}
       - {work}
     write_paths:
       - /tmp
@@ -2560,13 +2615,13 @@ profiles:
     max_memory_mb: 1024
     require_set_ai_thread: false
 "#,
+                canary_tls = canary_tls_dir.display(),
+                canary_tok = canary_tok_dir.display(),
                 work = work_canon.display()
             ),
         )
         .unwrap();
 
-        let ca_mount = PathBuf::from("/etc/mu-cd-canary/tls/ca.crt");
-        let tok_mount = PathBuf::from("/etc/mu-cd-canary/tokens/cd-readonly.token");
         let valid_cfg = ItSandboxConfig {
             host_ceiling_path: Some(ceiling_path.clone()),
             security_file_path: Some(profile_path.clone()),
@@ -2607,12 +2662,8 @@ profiles:
         );
         assert!(!plan.namespace_flags.unwrap().contains(CLONE_NEWNET));
         // Credential mounts must be strictly READ_ACCESS and narrowed from directory prefixes
-        assert!(!policy
-            .read_paths
-            .contains(&PathBuf::from("/etc/mu-cd-canary/tls")));
-        assert!(!policy
-            .read_paths
-            .contains(&PathBuf::from("/etc/mu-cd-canary/tokens")));
+        assert!(!policy.read_paths.contains(&canary_tls_dir));
+        assert!(!policy.read_paths.contains(&canary_tok_dir));
         for mount in [&ca_mount, &tok_mount] {
             let rule = plan
                 .landlock_rules
@@ -3139,6 +3190,20 @@ mu-cd-canary:x:987:986:MuCD Canary:/nonexistent:/usr/sbin/nologin
         );
         assert_eq!(parse_passwd_uid_gid(passwd, "nobody"), Some((65534, 65534)));
         assert_eq!(parse_passwd_uid_gid(passwd, "missing"), None);
+
+        let limits = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max stack size            8388608              unlimited            bytes
+Max locked memory         8388608              8388608              bytes
+";
+        assert_eq!(
+            parse_proc_limits_hard_memlock_bytes(limits),
+            Some(8_388_608)
+        );
+        assert_eq!(
+            parse_proc_limits_hard_memlock_bytes("Max locked memory unlimited unlimited bytes"),
+            None
+        );
     }
 
     #[test]
