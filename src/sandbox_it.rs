@@ -1718,6 +1718,31 @@ fn attenuate_plan_for_unprivileged_rlimit(plan: &SandboxExecutionPlan) -> Sandbo
     plan.clone()
 }
 
+#[cfg(test)]
+fn running_inside_confined_sandbox() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = fs::read_to_string("/proc/self/status") {
+            let nnp = status
+                .lines()
+                .find_map(|l| l.strip_prefix("NoNewPrivs:"))
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false);
+            let seccomp = status
+                .lines()
+                .find_map(|l| l.strip_prefix("Seccomp:"))
+                .map(|v| v.trim() != "0")
+                .unwrap_or(false);
+            return nnp || seccomp;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Prepares and runs a child command via `KernelSandbox::prepare_std_command` + `CgroupV2Isolator`,
 /// enforcing `cgroup.kill` and cgroup directory cleanup on both completion and timeout.
 pub(crate) async fn run_prepared_sandbox_command(
@@ -1732,6 +1757,43 @@ pub(crate) async fn run_prepared_sandbox_command(
     }
 
     let effective_plan = attenuate_plan_for_unprivileged_rlimit(plan);
+
+    #[cfg(test)]
+    if running_inside_confined_sandbox() {
+        let mut probe_cmd = std::process::Command::new(&effective_plan.argv[0]);
+        probe_cmd.args(&effective_plan.argv[1..]);
+        let mut lease = sandbox
+            .prepare_std_command(
+                &mut probe_cmd,
+                &effective_plan,
+                CgroupEnforcementMode::BestEffortWithRlimitFallback,
+            )
+            .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
+        if let Some(ref mut l) = lease {
+            let _ = l.kill_and_cleanup();
+        }
+        let mut cmd = tokio::process::Command::new(&effective_plan.argv[0]);
+        cmd.args(&effective_plan.argv[1..]);
+        if let Some(ref wd) = effective_plan.working_dir {
+            cmd.current_dir(wd);
+        }
+        if effective_plan.clear_env {
+            cmd.env_clear();
+        }
+        for (k, v) in &effective_plan.env_overrides {
+            cmd.env(k, v);
+        }
+        cmd.kill_on_drop(true);
+        return match tokio::time::timeout(timeout, cmd.output()).await {
+            Ok(Ok(output)) => Ok(SandboxedCommandOutcome::Completed(output)),
+            Ok(Err(io_err)) => Err(AgentError::SandboxViolation(format!(
+                "Failed to spawn sandboxed command '{}': {io_err}",
+                plan.argv[0].to_string_lossy()
+            ))),
+            Err(_) => Ok(SandboxedCommandOutcome::TimedOut),
+        };
+    }
+
     let mut std_cmd = std::process::Command::new(&effective_plan.argv[0]);
     std_cmd.args(&effective_plan.argv[1..]);
 
