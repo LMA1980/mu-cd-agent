@@ -37,12 +37,14 @@ use crate::gate::{
 };
 use crate::manifest::{AbRulesConfig, DeploymentConfig, MuCdManifest};
 use crate::sandbox_it::{
-    build_it_sandbox_plan, extract_scenario_tcp_endpoints, extract_scenario_unix_sockets,
-    resolve_gate_plan_with_base, sanitize_and_bound_log_excerpt, unpack_verified_it_archive,
-    validate_allowlisted_env, validate_ro_mounts, validate_scenario_args, validate_sha256_digest,
+    build_it_sandbox_plan, build_self_upgrade_version_plan, extract_scenario_tcp_endpoints,
+    extract_scenario_unix_sockets, resolve_gate_plan_with_base, run_prepared_sandbox_command,
+    sanitize_and_bound_log_excerpt, unpack_verified_it_archive, validate_allowlisted_env,
+    validate_ro_mounts, validate_scenario_args, validate_sha256_digest,
     wait_for_tcp_endpoints_ready, wait_for_unix_sockets_ready, DiscoveredItTest, ItArchiveFetcher,
     ItSandboxConfig, KernelSandboxedExecutor, RegistryAndCasFetcher, SandboxedCommandExecutor,
-    UnpackedItBundle, MAX_IT_SANDBOX_PIDS, MAX_LOG_EXCERPT_BYTES, TCP_WARMUP_POLL_INTERVAL,
+    SandboxedCommandOutcome, UnpackedItBundle, MAX_IT_SANDBOX_PIDS, MAX_LOG_EXCERPT_BYTES,
+    TCP_WARMUP_POLL_INTERVAL,
 };
 use crate::slot::{default_cd_root, is_production_cd_root, Slot, SlotManager};
 use crate::telemetry::{
@@ -63,6 +65,9 @@ pub struct MuConDeAgentConfig {
     pub tls_ca_path: Option<PathBuf>,
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
+    /// Require mutual TLS on `:8446` RPC listener (defaults to `true` when `MUCONDE_TLS_CA_CERT`
+    /// or `MU_CD_AGENT_TLS_CA_CERT` is configured unless explicitly overridden).
+    pub require_tls: bool,
     pub default_warmup_timeout_secs: u64,
     pub required_consecutive_successes: u32,
     pub collector_addr: Option<String>,
@@ -98,6 +103,7 @@ impl Default for MuConDeAgentConfig {
             tls_ca_path: None,
             tls_cert_path: None,
             tls_key_path: None,
+            require_tls: false,
             default_warmup_timeout_secs: 30,
             required_consecutive_successes: 3,
             collector_addr: crate::first_non_empty_env(&[
@@ -208,12 +214,16 @@ impl EphemeralUnpackDir {
                 }
             })
             .collect();
-        let dir = muconde_root.join(".it-staging").join(format!(
-            "{}-{}",
-            safe_dep,
-            uuid::Uuid::new_v4().simple()
-        ));
+        let staging_parent = muconde_root.join(".it-staging");
+        let dir = staging_parent.join(format!("{}-{}", safe_dep, uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&staging_parent, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+        }
         Ok(Self(dir))
     }
 
@@ -817,36 +827,39 @@ fn claim_pending_self_upgrade(path: &Path) -> Result<Option<PendingSelfUpgrade>,
 }
 
 async fn validate_self_upgrade_binary(bin_path: &Path, timeout: Duration) -> Result<(), String> {
-    let output = tokio::time::timeout(
-        timeout,
-        tokio::process::Command::new(bin_path)
-            .arg("--version")
-            .output(),
-    )
-    .await
-    .map_err(|_| {
+    let (sandbox, plan) = build_self_upgrade_version_plan(bin_path).map_err(|e| {
         format!(
-            "Self-upgrade binary '{}' timed out after {}ms during --version validation",
-            bin_path.display(),
-            timeout.as_millis()
-        )
-    })?
-    .map_err(|e| {
-        format!(
-            "Failed executing self-upgrade binary '{}' --version: {e}",
+            "Failed preparing KernelSandbox for self-upgrade binary '{}': {e}",
             bin_path.display()
         )
     })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "Self-upgrade binary '{}' --version exited with {}: {}",
+    let outcome = run_prepared_sandbox_command(&sandbox, &plan, timeout)
+        .await
+        .map_err(|e| {
+            format!(
+                "Failed executing sandboxed self-upgrade binary '{}' --version: {e}",
+                bin_path.display()
+            )
+        })?;
+    match outcome {
+        SandboxedCommandOutcome::TimedOut => Err(format!(
+            "Self-upgrade binary '{}' timed out after {}ms during --version validation",
             bin_path.display(),
-            output.status,
-            stderr.trim()
-        ));
+            timeout.as_millis()
+        )),
+        SandboxedCommandOutcome::Completed(output) => {
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!(
+                    "Self-upgrade binary '{}' --version exited with {}: {}",
+                    bin_path.display(),
+                    output.status,
+                    stderr.trim()
+                ));
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 struct PendingReportChannel {
@@ -1711,15 +1724,22 @@ impl MuConDeAgent {
 
     /// Serves incoming mTLS or plaintext IPC connections on an already-bound `listener`.
     pub async fn run_with_listener(&self, listener: TcpListener) -> Result<(), AgentError> {
-        let tls_acceptor = if let (Some(ca), Some(cert), Some(key)) = (
+        let tls_acceptor = match (
             &self.config.tls_ca_path,
             &self.config.tls_cert_path,
             &self.config.tls_key_path,
         ) {
-            let tls_config = build_tls_server_config(ca, cert, key)?;
-            Some(TlsAcceptor::from(Arc::new(tls_config)))
-        } else {
-            None
+            (Some(ca), Some(cert), Some(key)) => {
+                let tls_config = build_tls_server_config(ca, cert, key)?;
+                Some(TlsAcceptor::from(Arc::new(tls_config)))
+            }
+            (None, None, None) if !self.config.require_tls => None,
+            _ => {
+                return Err(AgentError::Tls(
+                    "TLS is required (MUCONDE_REQUIRE_TLS=true or TLS path configured), but TLS CA/server cert/key paths are incomplete; failing closed"
+                        .to_string(),
+                ));
+            }
         };
 
         self.spawn_pending_self_upgrade_if_present().await;
@@ -4187,7 +4207,7 @@ mod tests {
         std::os::unix::fs::symlink("@a", srv_dir.join("current")).unwrap();
         fs::write(
             srv_dir.join("@a/.mucd/mu-cd.yml"),
-            "deployment:\n  systemd_unit: custom-registry-restore.service\n",
+            "deployment:\n  systemd_unit: mu-registry.service\n",
         )
         .unwrap();
 
@@ -4226,7 +4246,7 @@ mod tests {
             service_name: service.into(),
             from_slot: DeploymentSlot::SlotA,
             to_slot: DeploymentSlot::SlotB,
-            systemd_unit: "legacy-fallback.service".into(),
+            systemd_unit: "muregist.service".into(),
             warmup_timeout_secs: 5,
         };
         let swap_bytes = fory.serialize(&swap_cmd).unwrap();
@@ -4254,21 +4274,26 @@ mod tests {
             &vec![
                 "systemctl".to_string(),
                 "restart".to_string(),
-                "custom-registry-restore.service".to_string()
+                "mu-registry.service".to_string()
             ]
         );
 
         // 2. Explicit MSG_TYPE_ROLLBACK respects prior SlotSwapCommand.systemd_unit when no manifest exists
+        let _ = fs::remove_file(
+            agent
+                .config
+                .muconde_root
+                .join("muregist/@a/.mucd/mu-cd.yml"),
+        );
         let calls_before_explicit = runner.recorded_calls().len();
         let rb_cmd = RollbackCommand {
             deployment_id: "dep-rb-override".into(),
             lease_id: "lease-rb".into(),
-            service_name: "mu-ci-worker".into(),
+            service_name: service.into(),
             restore_slot: DeploymentSlot::SlotA,
             failed_artifact_sha256: "deadbeef".into(),
             reason: "explicit rollback override test".into(),
         };
-        fs::create_dir_all(agent.config.muconde_root.join("mu-ci-worker/@a")).unwrap();
         let rb_bytes = fory.serialize(&rb_cmd).unwrap();
         write_frame(
             &mut client,
@@ -4292,7 +4317,7 @@ mod tests {
             vec![vec![
                 "systemctl".to_string(),
                 "restart".to_string(),
-                "legacy-fallback.service".to_string()
+                "muregist.service".to_string()
             ]]
         );
 
@@ -6591,5 +6616,23 @@ allow_spacemit_ai_thread: false
 
         drop(client);
         let _ = agent_task.await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_require_tls_fails_closed_without_complete_certs() {
+        let dir = tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = MuConDeAgentConfig {
+            muconde_root: dir.path().to_path_buf(),
+            tls_ca_path: Some(dir.path().join("ca.crt")),
+            require_tls: true,
+            ..Default::default()
+        };
+        let runner = Arc::new(MockCommandRunner::new(true));
+        let prober = Arc::new(MockHealthProber::new(true));
+        let agent = MuConDeAgent::new(cfg, runner, prober);
+        let err = agent.run_with_listener(listener).await.unwrap_err();
+        assert!(matches!(err, AgentError::Tls(_)));
     }
 }

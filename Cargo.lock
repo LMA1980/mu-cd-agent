@@ -1250,7 +1250,7 @@ dependencies = [
 [[package]]
 name = "mu-ci-isolation"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-ci-isolation.git?branch=main#51cedc1bb531ce911a26d2a84098a40079d77356"
+source = "git+https://github.com/LMA1980/mu-ci-isolation.git?rev=198a89b8583163f38868a6081499355ee86708cd#198a89b8583163f38868a6081499355ee86708cd"
 dependencies = [
  "landlock",
  "libc",

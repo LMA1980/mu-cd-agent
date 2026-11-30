@@ -506,9 +506,11 @@ impl SlotManager {
 
         if let Some(ref u) = manifest_unit {
             validate_unit_name(u)?;
+            ensure_allowed_systemd_unit(service, deployment, u)?;
         }
         if let Some(ref u) = cmd_unit {
             validate_unit_name(u)?;
+            ensure_allowed_systemd_unit(service, deployment, u)?;
         }
 
         let mut candidates = Vec::new();
@@ -582,6 +584,22 @@ fn validate_unit_name(unit: &str) -> Result<(), AgentError> {
     Ok(())
 }
 
+fn ensure_allowed_systemd_unit(
+    service: &str,
+    deployment: Option<&DeploymentConfig>,
+    unit: &str,
+) -> Result<(), AgentError> {
+    if candidate_systemd_units(service).iter().any(|u| u == unit) {
+        return Ok(());
+    }
+    if deployment.and_then(|d| d.normalized_web_root()).is_some() && unit == "nginx.service" {
+        return Ok(());
+    }
+    Err(AgentError::InvalidServiceName(format!(
+        "Refusing non-allowlisted systemd unit '{unit}' for service '{service}'"
+    )))
+}
+
 /// Resolves the destination Nginx web root for a static web service.
 pub fn resolve_web_root(
     service: &str,
@@ -641,6 +659,7 @@ pub fn resolve_install_binary_path(
     service: &str,
     deployment: Option<&DeploymentConfig>,
 ) -> Result<Option<String>, AgentError> {
+    let allowed_bins = candidate_binary_names(service);
     if let Some(raw) = deployment.and_then(|d| d.normalized_install_path()) {
         if raw.contains("..")
             || raw.contains('\\')
@@ -650,15 +669,31 @@ pub fn resolve_install_binary_path(
                 "Refusing unsafe install_path '{raw}' (must live under /usr/local/bin/ or /usr/bin/)"
             )));
         }
+        let file_name = Path::new(raw)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let exact_parent_match =
+            raw == format!("/usr/local/bin/{file_name}") || raw == format!("/usr/bin/{file_name}");
+        if file_name.is_empty() || !exact_parent_match || !allowed_bins.contains(&file_name) {
+            return Err(AgentError::InvalidServiceName(format!(
+                "Refusing non-allowlisted install_path '{raw}' for service '{service}'"
+            )));
+        }
         return Ok(Some(raw.to_string()));
     }
     if let Some(bin) = deployment.and_then(|d| d.normalized_binary()) {
         if bin.contains('/') || bin.contains('\\') || bin.contains("..") {
             return Err(AgentError::PathTraversal(bin.to_string()));
         }
+        if !allowed_bins.contains(&bin) {
+            return Err(AgentError::InvalidServiceName(format!(
+                "Refusing non-allowlisted binary '{bin}' for service '{service}'"
+            )));
+        }
         return Ok(Some(format!("/usr/local/bin/{bin}")));
     }
-    Ok(candidate_binary_names(service)
+    Ok(allowed_bins
         .first()
         .map(|bin_name| format!("/usr/local/bin/{bin_name}")))
 }
@@ -923,13 +958,13 @@ mod tests {
             Err(AgentError::PathTraversal(_))
         ));
 
-        // Rollback without explicit deployment falls back to manifest in restore slot dir
+        // Rollback without explicit deployment falls back to allowlisted manifest override in restore slot dir
         let svc_dir = root.join("mu-cd-controller");
         fs::create_dir_all(svc_dir.join("@a/.mucd")).unwrap();
         fs::create_dir_all(svc_dir.join("@b")).unwrap();
         fs::write(
             svc_dir.join("@a/.mucd/mu-cd.yml"),
-            "deployment:\n  systemd_unit: custom-controller-restore.service\n",
+            "deployment:\n  systemd_unit: muconde-controller.service\n",
         )
         .unwrap();
         let rb_runner = Arc::new(MockCommandRunner::new(true));
@@ -947,8 +982,79 @@ mod tests {
             vec![
                 "systemctl".to_string(),
                 "restart".to_string(),
-                "custom-controller-restore.service".to_string()
+                "muconde-controller.service".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn test_strict_install_path_and_systemd_unit_contract_allowlists() {
+        let dir = tempdir().unwrap();
+        let runner = Arc::new(MockCommandRunner::new(true));
+        let mgr = SlotManager::new(dir.path(), runner);
+
+        // Allowed install_path matching candidate_binary_names(service)
+        let ok_dep = DeploymentConfig {
+            install_path: Some("/usr/bin/mu-registry".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_install_binary_path("muregist", Some(&ok_dep))
+                .unwrap()
+                .as_deref(),
+            Some("/usr/bin/mu-registry")
+        );
+
+        // Arbitrary install_path outside service contract rejected fail-closed
+        for bad_path in [
+            "/usr/bin/bash",
+            "/usr/local/bin/mu-cd-agent",
+            "/usr/local/bin/sub/mu-registry",
+        ] {
+            let bad_dep = DeploymentConfig {
+                install_path: Some(bad_path.into()),
+                ..Default::default()
+            };
+            assert!(
+                resolve_install_binary_path("muregist", Some(&bad_dep)).is_err(),
+                "expected install_path '{bad_path}' to be rejected for muregist"
+            );
+        }
+
+        let bad_bin = DeploymentConfig {
+            binary: Some("evil-bin".into()),
+            ..Default::default()
+        };
+        assert!(resolve_install_binary_path("muregist", Some(&bad_bin)).is_err());
+
+        // Arbitrary systemd_unit rejected unless in candidate_systemd_units(service)
+        for bad_unit in ["sshd.service", "custom-evil.service", "nginx.service"] {
+            let bad_dep = DeploymentConfig {
+                systemd_unit: Some(bad_unit.into()),
+                ..Default::default()
+            };
+            assert!(
+                mgr.resolve_systemd_restart_target("mu-cd-controller", Some(&bad_dep), None)
+                    .is_err(),
+                "expected manifest systemd_unit '{bad_unit}' to be rejected for mu-cd-controller"
+            );
+            assert!(
+                mgr.resolve_systemd_restart_target("mu-cd-controller", None, Some(bad_unit))
+                    .is_err(),
+                "expected cmd systemd_unit '{bad_unit}' to be rejected for mu-cd-controller"
+            );
+        }
+
+        // nginx.service permitted for web_root deploys or static web services
+        let web_dep = DeploymentConfig {
+            web_root: Some("/var/www/mu-console".into()),
+            systemd_unit: Some("nginx.service".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            mgr.resolve_systemd_restart_target("mu-console", Some(&web_dep), None)
+                .unwrap(),
+            "nginx.service"
         );
     }
 
