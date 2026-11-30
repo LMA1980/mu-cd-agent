@@ -125,7 +125,12 @@ impl SystemHealthProber {
             let slot_current = root.join(service).join("current");
             if let Ok(Some(manifest)) = MuCdManifest::load_optional_from_dir(&slot_current) {
                 if let Some(unit) = manifest.deployment.normalized_systemd_unit() {
-                    units.push(unit);
+                    let allowed = candidate_systemd_units(service);
+                    let is_allowed_web = manifest.deployment.normalized_web_root().is_some()
+                        && unit == "nginx.service";
+                    if allowed.contains(&unit) || is_allowed_web {
+                        units.push(unit);
+                    }
                 }
             }
         }

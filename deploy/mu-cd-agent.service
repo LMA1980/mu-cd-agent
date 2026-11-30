@@ -23,6 +23,21 @@ ProtectHome=read-only
 PrivateTmp=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
+Slice=mu-ci-isolation.slice
+Delegate=pids memory cpu cpuset io
+MemoryMax=2G
+TasksMax=512
+LimitMEMLOCK=67108864
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictNamespaces=user mnt pid ipc uts net cgroup
+SELinuxContext=-system_u:system_r:mu_cd_agent_t:s0
+AppArmorProfile=-usr.local.bin.mu-cd-agent
+
 ReadWritePaths=/var/lib/mu-cd-agent -/srv/mucd -/srv/muconde /usr/local/bin -/var/www -/srv/www
 InaccessiblePaths=/etc/shadow
 

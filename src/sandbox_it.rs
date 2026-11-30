@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use flate2::read::GzDecoder;
 use mu_ci_isolation::{
-    normalize_clean_path, register_ai_thread_if_present, resolve_effective_policy,
-    DesiredProfileConfig, DesiredSecurityFile, EffectiveSandboxPolicy, HostCeilingConfig,
-    IsolationBackend, KernelSandbox, NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan,
-    TaskSandboxConfig, DEFAULT_SET_AI_THREAD_PATH, MAX_K3_MEMLOCK_KB, READ_ACCESS,
+    normalize_clean_path, resolve_effective_policy, CgroupEnforcementMode, DesiredProfileConfig,
+    DesiredSecurityFile, EffectiveSandboxPolicy, HostCeilingConfig, IsolationBackend,
+    KernelSandbox, NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan, TaskSandboxConfig,
+    DEFAULT_SET_AI_THREAD_PATH, MAX_K3_MEMLOCK_KB, READ_ACCESS,
 };
 use mu_observable_ipc::{DeterministicSecretRedactor, SecretRedactor};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,21 @@ const BASELINE_RUNTIME_READ_PATHS: &[&str] = &[
     "/etc/ssl",
     "/etc/hosts",
     "/etc/resolv.conf",
+    "/etc/ld.so.cache",
+    "/dev",
+    "/proc",
+];
+
+// Include runtime linker and shared-library paths (`/lib*`, `/usr/lib*`) so Landlock ABI v1-v6
+// permits `PT_INTERP` (`ld-linux`) and shared library `mmap(PROT_EXEC)` during child `execve`.
+const BASELINE_RUNTIME_EXEC_PATHS: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+    "/usr/lib",
+    "/usr/lib64",
+    "/lib",
+    "/lib64",
 ];
 
 const DEFAULT_CANARY_READ_PREFIXES: &[&str] =
@@ -264,6 +279,9 @@ pub fn unpack_verified_it_archive(
         match entry_type {
             EntryType::Directory => {
                 fs::create_dir_all(&target_path)?;
+                let mut perms = fs::metadata(&target_path)?.permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&target_path, perms)?;
             }
             EntryType::Regular => {
                 let size = entry.header().size().map_err(|e| {
@@ -1073,11 +1091,10 @@ fn resolve_host_ceiling(
     push_unique_clean(&mut allowed_write_prefixes, sandbox_tmp);
     push_unique_clean(&mut allowed_write_prefixes, canon_work);
 
-    let mut allowed_exec_prefixes = vec![
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
+    let mut allowed_exec_prefixes: Vec<PathBuf> = BASELINE_RUNTIME_EXEC_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
     push_unique_clean(&mut allowed_exec_prefixes, canon_work);
     push_unique_clean(&mut allowed_exec_prefixes, work_dir);
 
@@ -1094,6 +1111,11 @@ fn resolve_host_ceiling(
         max_memory_mb: cfg.max_memory_mb.max(64),
         max_pids: MAX_IT_SANDBOX_PIDS,
         allow_spacemit_ai_thread: false,
+        allowed_selinux_contexts: Vec::new(),
+        require_selinux: false,
+        require_apparmor: false,
+        allowed_bind_tcp_ports: Vec::new(),
+        allowed_connect_tcp_ports: Vec::new(),
     })
 }
 
@@ -1158,6 +1180,7 @@ fn build_profile_and_task(
             max_memory_mb: (cfg.max_memory_mb != 1024).then_some(cfg.max_memory_mb),
             cpu_affinity_mask: None,
             require_set_ai_thread: None,
+            ..Default::default()
         };
         return Ok((base, task));
     }
@@ -1189,7 +1212,7 @@ fn build_profile_and_task(
     push_unique_clean(&mut write_paths, sandbox_tmp);
 
     let mut exec_paths = Vec::new();
-    for exec_default in ["/usr/bin", "/bin", "/usr/local/bin"] {
+    for exec_default in BASELINE_RUNTIME_EXEC_PATHS {
         let p = Path::new(exec_default);
         if is_covered_by_prefixes(p, &ceiling.allowed_exec_prefixes) {
             push_unique_clean(&mut exec_paths, p);
@@ -1212,6 +1235,9 @@ fn build_profile_and_task(
         max_memory_mb: Some(ceiling.max_memory_mb),
         cpu_affinity_mask: None,
         require_set_ai_thread: false,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        selinux_exec_context: None,
     };
 
     let task = TaskSandboxConfig {
@@ -1225,6 +1251,7 @@ fn build_profile_and_task(
         max_memory_mb: Some(cfg.max_memory_mb),
         cpu_affinity_mask: None,
         require_set_ai_thread: Some(false),
+        ..Default::default()
     };
 
     Ok((desired_profile, task))
@@ -1313,13 +1340,62 @@ pub fn build_it_sandbox_plan(
     sandbox
         .validate_host_support(&effective)
         .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
-    let plan = sandbox
+    let mut plan = sandbox
         .build_execution_plan(&effective, argv)
         .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
+    plan.drop_uid_gid = resolve_unprivileged_drop_uid_gid();
 
     verify_ro_mounts_strictly_readonly(&validated_ro_mounts, &effective, &plan)?;
 
     Ok((effective, plan))
+}
+
+/// Parses a `username:...:uid:gid:...` line from `/etc/passwd`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_passwd_uid_gid(passwd_contents: &str, username: &str) -> Option<(u32, u32)> {
+    for line in passwd_contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let name = fields.next()?;
+        if name != username {
+            continue;
+        }
+        let _pw = fields.next()?;
+        let uid = fields.next()?.parse::<u32>().ok()?;
+        let gid = fields.next()?.parse::<u32>().ok()?;
+        return Some((uid, gid));
+    }
+    None
+}
+
+/// Resolves an unprivileged `(uid, gid)` pair (`mu-cd-canary` or fallback `nobody` `65534:65534`)
+/// on Linux when the current process runs with effective UID `0`.
+///
+/// Returns `None` when non-root or on non-Linux hosts.
+pub fn resolve_unprivileged_drop_uid_gid() -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = fs::metadata("/proc/self").ok()?.uid();
+        if euid != 0 {
+            return None;
+        }
+        let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+        if let Some(ids) = parse_passwd_uid_gid(&passwd, "mu-cd-canary") {
+            return Some(ids);
+        }
+        if let Some(ids) = parse_passwd_uid_gid(&passwd, "nobody") {
+            return Some(ids);
+        }
+        Some((65_534, 65_534))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn merge_effective_args(base: &[String], extra: &[String]) -> Result<Vec<String>, AgentError> {
@@ -1364,9 +1440,330 @@ pub trait SandboxedCommandExecutor: Send + Sync {
     ) -> Result<SandboxedExecutionOutput, AgentError>;
 }
 
+/// Builds a minimal offline `KernelSandbox` execution plan for self-upgrade `--version` checks.
+pub(crate) fn build_self_upgrade_version_plan(
+    bin_path: &Path,
+) -> Result<(KernelSandbox, SandboxExecutionPlan), AgentError> {
+    let canon_bin = fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
+    let Some(clean_bin) = normalize_clean_path(&canon_bin) else {
+        return Err(AgentError::SandboxViolation(format!(
+            "Self-upgrade binary path '{}' must be an absolute normalized path",
+            bin_path.display()
+        )));
+    };
+    let parent_dir = clean_bin
+        .parent()
+        .unwrap_or_else(|| Path::new("/usr/local/bin"))
+        .to_path_buf();
+
+    let mut read_paths: Vec<PathBuf> = BASELINE_RUNTIME_READ_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    push_unique_clean(&mut read_paths, &parent_dir);
+
+    let write_paths = vec![PathBuf::from("/tmp")];
+    let mut exec_paths: Vec<PathBuf> = BASELINE_RUNTIME_EXEC_PATHS
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    push_unique_clean(&mut exec_paths, &parent_dir);
+
+    let ceiling = HostCeilingConfig {
+        node_id: "mu-cd-agent-self-upgrade".to_string(),
+        arch: canonical_sandbox_arch().to_string(),
+        allowed_backends: vec![SandboxBackendKind::Kernel],
+        allowed_read_prefixes: read_paths.clone(),
+        allowed_write_prefixes: write_paths.clone(),
+        allowed_exec_prefixes: exec_paths.clone(),
+        allowed_egress_cidrs: Vec::new(),
+        max_memlock_kb: MAX_K3_MEMLOCK_KB,
+        max_cpu_cores: 2,
+        max_memory_mb: 512,
+        max_pids: 64,
+        allow_spacemit_ai_thread: false,
+        allowed_selinux_contexts: Vec::new(),
+        require_selinux: false,
+        require_apparmor: false,
+        allowed_bind_tcp_ports: Vec::new(),
+        allowed_connect_tcp_ports: Vec::new(),
+    };
+
+    let desired_profile = DesiredProfileConfig {
+        backend: SandboxBackendKind::Kernel,
+        read_paths: read_paths.clone(),
+        write_paths: write_paths.clone(),
+        exec_paths: exec_paths.clone(),
+        network_egress_cidrs: Vec::new(),
+        memlock_limit_kb: DEFAULT_IT_MEMLOCK_KB,
+        max_pids: 64,
+        max_memory_mb: Some(512),
+        cpu_affinity_mask: None,
+        require_set_ai_thread: false,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        selinux_exec_context: None,
+    };
+
+    let task = TaskSandboxConfig {
+        backend: Some(SandboxBackendKind::Kernel),
+        read_paths,
+        write_paths,
+        exec_paths,
+        network_mode: NetworkEgressMode::Offline,
+        memlock_limit_kb: Some(DEFAULT_IT_MEMLOCK_KB),
+        max_pids: Some(64),
+        max_memory_mb: Some(512),
+        cpu_affinity_mask: None,
+        require_set_ai_thread: Some(false),
+        ..Default::default()
+    };
+
+    let effective = resolve_effective_policy(&ceiling, &desired_profile, &task)
+        .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
+
+    let sandbox = KernelSandbox::new();
+    sandbox
+        .validate_host_support(&effective)
+        .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
+    let argv = vec![
+        clean_bin.as_os_str().to_os_string(),
+        OsString::from("--version"),
+    ];
+    let mut plan = sandbox
+        .build_execution_plan(&effective, &argv)
+        .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
+    plan.drop_uid_gid = resolve_unprivileged_drop_uid_gid();
+    if plan.drop_uid_gid.is_some() {
+        let _ = ensure_dir_mode(&parent_dir, 0o755);
+        let _ = ensure_dir_mode(&clean_bin, 0o755);
+    }
+    plan.clear_env = true;
+    plan.env_overrides.insert(
+        "PATH".to_string(),
+        "/usr/local/bin:/usr/bin:/bin".to_string(),
+    );
+
+    Ok((sandbox, plan))
+}
+
+/// Outcome of running a prepared `KernelSandbox` child command with timeout and cgroup cleanup.
+pub(crate) enum SandboxedCommandOutcome {
+    Completed(std::process::Output),
+    TimedOut,
+}
+
+fn ensure_dir_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(mode);
+    fs::set_permissions(path, perms)
+}
+
+fn is_readable_by_uid_gid(path: &Path, uid: u32, gid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        let mode = meta.mode();
+        if (mode & 0o004) != 0 {
+            return true;
+        }
+        if meta.uid() == uid && (mode & 0o400) != 0 {
+            return true;
+        }
+        if meta.gid() == gid && (mode & 0o040) != 0 {
+            return true;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, uid, gid);
+        true
+    }
+}
+
+struct PreparedDropPaths {
+    env: Vec<(String, String)>,
+    creds_dir: Option<PathBuf>,
+}
+
+fn prepare_drop_uid_gid_paths(
+    work_dir: &Path,
+    command_path: &Path,
+    sandbox_tmp: &Path,
+    allowlisted_env: &[(String, String)],
+    drop_uid_gid: Option<(u32, u32)>,
+) -> Result<PreparedDropPaths, AgentError> {
+    let mut resolved_env = allowlisted_env.to_vec();
+    let Some((uid, gid)) = drop_uid_gid else {
+        return Ok(PreparedDropPaths {
+            env: resolved_env,
+            creds_dir: None,
+        });
+    };
+
+    if let Some(parent) = work_dir.parent() {
+        if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == ".it-staging")
+        {
+            let _ = ensure_dir_mode(parent, 0o755);
+        }
+    }
+    let _ = ensure_dir_mode(work_dir, 0o755);
+    let _ = ensure_dir_mode(sandbox_tmp, 0o700);
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::chown(sandbox_tmp, Some(uid), Some(gid));
+    }
+
+    if let Some(cmd_parent) = command_path.parent() {
+        if cmd_parent.starts_with(work_dir) {
+            let mut cur = cmd_parent;
+            while cur != work_dir {
+                let _ = ensure_dir_mode(cur, 0o755);
+                let Some(next) = cur.parent() else { break };
+                cur = next;
+            }
+        }
+    }
+    let _ = ensure_dir_mode(command_path, 0o755);
+
+    let mut creds_dir: Option<PathBuf> = None;
+    for (key, value) in &mut resolved_env {
+        if !FILE_MOUNT_ENV_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let src = Path::new(value.as_str());
+        if !src.is_file() || is_readable_by_uid_gid(src, uid, gid) {
+            continue;
+        }
+        let target_dir = match creds_dir {
+            Some(ref d) => d.clone(),
+            None => {
+                let d = work_dir.join(".sandbox_creds");
+                fs::create_dir_all(&d)?;
+                let _ = ensure_dir_mode(&d, 0o750);
+                #[cfg(unix)]
+                {
+                    let _ = std::os::unix::fs::chown(&d, Some(uid), Some(gid));
+                }
+                creds_dir = Some(d.clone());
+                d
+            }
+        };
+        let staged_name = format!(
+            "{}_{}",
+            key.to_ascii_lowercase(),
+            src.file_name().and_then(|n| n.to_str()).unwrap_or("cred")
+        );
+        let staged_path = target_dir.join(staged_name);
+        fs::copy(src, &staged_path)?;
+        let _ = ensure_dir_mode(&staged_path, 0o440);
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::chown(&staged_path, Some(uid), Some(gid));
+        }
+        *value = staged_path.to_string_lossy().into_owned();
+    }
+
+    Ok(PreparedDropPaths {
+        env: resolved_env,
+        creds_dir,
+    })
+}
+
+/// Parses the hard `Max locked memory` byte ceiling from Linux `/proc/self/limits`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_limits_hard_memlock_bytes(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Max locked memory") {
+            let mut cols = rest.split_whitespace();
+            let _soft = cols.next()?;
+            let hard = cols.next()?;
+            if hard.eq_ignore_ascii_case("unlimited") {
+                return None;
+            }
+            return hard.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn attenuate_plan_for_unprivileged_rlimit(plan: &SandboxExecutionPlan) -> SandboxExecutionPlan {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let is_unprivileged = fs::metadata("/proc/self")
+            .map(|m| m.uid() != 0)
+            .unwrap_or(false);
+        if is_unprivileged {
+            if let Ok(limits) = fs::read_to_string("/proc/self/limits") {
+                if let Some(hard_bytes) = parse_proc_limits_hard_memlock_bytes(&limits) {
+                    if hard_bytes >= 1024 && hard_bytes < plan.memlock_bytes {
+                        let mut clamped = plan.clone();
+                        // Align down to 1 KiB boundary because KernelSandbox converts bytes / 1024.
+                        clamped.memlock_bytes = (hard_bytes / 1024) * 1024;
+                        return clamped;
+                    }
+                }
+            }
+        }
+    }
+    plan.clone()
+}
+
+/// Prepares and runs a child command via `KernelSandbox::prepare_std_command` + `CgroupV2Isolator`,
+/// enforcing `cgroup.kill` and cgroup directory cleanup on both completion and timeout.
+pub(crate) async fn run_prepared_sandbox_command(
+    sandbox: &KernelSandbox,
+    plan: &SandboxExecutionPlan,
+    timeout: Duration,
+) -> Result<SandboxedCommandOutcome, AgentError> {
+    if plan.argv.is_empty() {
+        return Err(AgentError::SandboxViolation(
+            "Cannot execute sandboxed command with empty argv".to_string(),
+        ));
+    }
+
+    let effective_plan = attenuate_plan_for_unprivileged_rlimit(plan);
+    let mut std_cmd = std::process::Command::new(&effective_plan.argv[0]);
+    std_cmd.args(&effective_plan.argv[1..]);
+
+    let mut cgroup_lease = sandbox
+        .prepare_std_command(
+            &mut std_cmd,
+            &effective_plan,
+            CgroupEnforcementMode::BestEffortWithRlimitFallback,
+        )
+        .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
+
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+
+    let result = tokio::time::timeout(timeout, cmd.output()).await;
+    if let Some(ref mut lease) = cgroup_lease {
+        let _ = lease.kill_and_cleanup();
+    }
+
+    match result {
+        Ok(Ok(output)) => Ok(SandboxedCommandOutcome::Completed(output)),
+        Ok(Err(io_err)) => Err(AgentError::SandboxViolation(format!(
+            "Failed to spawn sandboxed command '{}': {io_err}",
+            plan.argv[0].to_string_lossy()
+        ))),
+        Err(_) => Ok(SandboxedCommandOutcome::TimedOut),
+    }
+}
+
 /// Default `KernelSandbox` command executor validating the `MuIsolation` execution plan
 /// (`max_pids <= 256`, Landlock, namespace flags, seccomp-BPF, memlock cap) and running
-/// each test directly with a cleared minimal environment plus explicitly allowlisted vars.
+/// each test directly via `KernelSandbox::prepare_std_command` + `CgroupV2Isolator`.
 #[derive(Debug, Default)]
 pub struct KernelSandboxedExecutor;
 
@@ -1388,43 +1785,68 @@ impl SandboxedCommandExecutor for KernelSandboxedExecutor {
             argv.push(OsString::from(arg));
         }
 
-        let (effective_policy, execution_plan) =
+        let (effective_policy, mut execution_plan) =
             build_it_sandbox_plan(work_dir, &argv, sandbox_cfg)?;
-
-        let _ = register_ai_thread_if_present(
-            &sandbox_cfg.proc_ai_thread_path,
-            std::process::id(),
-            effective_policy.cpu_affinity_mask,
-            effective_policy.require_set_ai_thread,
-        )
-        .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
 
         let sandbox_tmp = work_dir.join(".sandbox_tmp");
         fs::create_dir_all(&sandbox_tmp)?;
 
-        let started = Instant::now();
-        let mut cmd = tokio::process::Command::new(&test.command_path);
-        cmd.args(&effective_args)
-            .current_dir(&test.working_dir)
-            .kill_on_drop(true)
-            .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("TMPDIR", &sandbox_tmp)
-            .env("MU_CD_IT_SERVICE", service_name)
-            .env("MU_CD_IT_SLOT", slot.as_str())
-            .env("MU_CD_IT_WORKDIR", work_dir)
-            .env("MUCONDE_IT_SERVICE", service_name)
-            .env("MUCONDE_IT_SLOT", slot.as_str())
-            .env("MUCONDE_IT_WORKDIR", work_dir);
-        for (key, value) in &sandbox_cfg.allowlisted_env {
-            cmd.env(key, value);
+        let PreparedDropPaths {
+            env: resolved_env,
+            creds_dir: staged_creds_dir,
+        } = prepare_drop_uid_gid_paths(
+            work_dir,
+            &test.command_path,
+            &sandbox_tmp,
+            &sandbox_cfg.allowlisted_env,
+            execution_plan.drop_uid_gid,
+        )?;
+
+        execution_plan.working_dir = Some(test.working_dir.clone());
+        execution_plan.clear_env = true;
+        execution_plan.env_overrides.insert(
+            "PATH".to_string(),
+            "/usr/local/bin:/usr/bin:/bin".to_string(),
+        );
+        execution_plan.env_overrides.insert(
+            "TMPDIR".to_string(),
+            sandbox_tmp.to_string_lossy().into_owned(),
+        );
+        execution_plan
+            .env_overrides
+            .insert("MU_CD_IT_SERVICE".to_string(), service_name.to_string());
+        execution_plan
+            .env_overrides
+            .insert("MU_CD_IT_SLOT".to_string(), slot.as_str().to_string());
+        execution_plan.env_overrides.insert(
+            "MU_CD_IT_WORKDIR".to_string(),
+            work_dir.to_string_lossy().into_owned(),
+        );
+        execution_plan
+            .env_overrides
+            .insert("MUCONDE_IT_SERVICE".to_string(), service_name.to_string());
+        execution_plan
+            .env_overrides
+            .insert("MUCONDE_IT_SLOT".to_string(), slot.as_str().to_string());
+        execution_plan.env_overrides.insert(
+            "MUCONDE_IT_WORKDIR".to_string(),
+            work_dir.to_string_lossy().into_owned(),
+        );
+        for (key, value) in resolved_env {
+            execution_plan.env_overrides.insert(key, value);
         }
 
-        let result = tokio::time::timeout(timeout, cmd.output()).await;
+        let sandbox = KernelSandbox::with_proc_ai_thread_path(&sandbox_cfg.proc_ai_thread_path);
+        let started = Instant::now();
+        let run_res = run_prepared_sandbox_command(&sandbox, &execution_plan, timeout).await;
         let duration_ms = started.elapsed().as_millis() as u64;
 
-        match result {
-            Ok(Ok(output)) => {
+        if let Some(creds_dir) = staged_creds_dir {
+            let _ = fs::remove_dir_all(creds_dir);
+        }
+
+        match run_res? {
+            SandboxedCommandOutcome::Completed(output) => {
                 let mut combined = String::new();
                 if !output.stdout.is_empty() {
                     combined.push_str(&String::from_utf8_lossy(&output.stdout));
@@ -1444,11 +1866,7 @@ impl SandboxedCommandExecutor for KernelSandboxedExecutor {
                     execution_plan,
                 })
             }
-            Ok(Err(io_err)) => Err(AgentError::SandboxViolation(format!(
-                "Failed to spawn sandboxed test '{}': {io_err}",
-                test.name
-            ))),
-            Err(_) => Ok(SandboxedExecutionOutput {
+            SandboxedCommandOutcome::TimedOut => Ok(SandboxedExecutionOutput {
                 passed: false,
                 exit_code: None,
                 duration_ms,
@@ -2117,6 +2535,17 @@ profiles:
 
         let dir = exec_tempdir();
         let work_canon = fs::canonicalize(dir.path()).unwrap();
+        let canary_root = exec_tempdir();
+        let canary_canon = fs::canonicalize(canary_root.path()).unwrap();
+        let canary_tls_dir = canary_canon.join("tls");
+        let canary_tok_dir = canary_canon.join("tokens");
+        fs::create_dir_all(&canary_tls_dir).unwrap();
+        fs::create_dir_all(&canary_tok_dir).unwrap();
+        let ca_mount = canary_tls_dir.join("ca.crt");
+        let tok_mount = canary_tok_dir.join("cd-readonly.token");
+        fs::write(&ca_mount, b"dummy-ca").unwrap();
+        fs::write(&tok_mount, b"dummy-token").unwrap();
+
         let argv = vec![OsString::from("/bin/true")];
 
         let ceiling_path = dir.path().join("ceiling.yml");
@@ -2135,8 +2564,8 @@ allowed_read_prefixes:
   - /etc/ssl
   - /etc/hosts
   - /etc/resolv.conf
-  - /etc/mu-cd-canary/tls
-  - /etc/mu-cd-canary/tokens
+  - {canary_tls}
+  - {canary_tok}
   - {work}
 allowed_write_prefixes:
   - /tmp
@@ -2155,6 +2584,8 @@ max_memory_mb: 4096
 max_pids: 512
 allow_spacemit_ai_thread: false
 "#,
+                canary_tls = canary_tls_dir.display(),
+                canary_tok = canary_tok_dir.display(),
                 work = work_canon.display()
             ),
         )
@@ -2176,8 +2607,8 @@ profiles:
       - /etc/ssl
       - /etc/hosts
       - /etc/resolv.conf
-      - /etc/mu-cd-canary/tls
-      - /etc/mu-cd-canary/tokens
+      - {canary_tls}
+      - {canary_tok}
       - {work}
     write_paths:
       - /tmp
@@ -2194,13 +2625,13 @@ profiles:
     max_memory_mb: 1024
     require_set_ai_thread: false
 "#,
+                canary_tls = canary_tls_dir.display(),
+                canary_tok = canary_tok_dir.display(),
                 work = work_canon.display()
             ),
         )
         .unwrap();
 
-        let ca_mount = PathBuf::from("/etc/mu-cd-canary/tls/ca.crt");
-        let tok_mount = PathBuf::from("/etc/mu-cd-canary/tokens/cd-readonly.token");
         let valid_cfg = ItSandboxConfig {
             host_ceiling_path: Some(ceiling_path.clone()),
             security_file_path: Some(profile_path.clone()),
@@ -2241,12 +2672,8 @@ profiles:
         );
         assert!(!plan.namespace_flags.unwrap().contains(CLONE_NEWNET));
         // Credential mounts must be strictly READ_ACCESS and narrowed from directory prefixes
-        assert!(!policy
-            .read_paths
-            .contains(&PathBuf::from("/etc/mu-cd-canary/tls")));
-        assert!(!policy
-            .read_paths
-            .contains(&PathBuf::from("/etc/mu-cd-canary/tokens")));
+        assert!(!policy.read_paths.contains(&canary_tls_dir));
+        assert!(!policy.read_paths.contains(&canary_tok_dir));
         for mount in [&ca_mount, &tok_mount] {
             let rule = plan
                 .landlock_rules
@@ -2373,7 +2800,10 @@ allow_spacemit_ai_thread: false
         let seccomp = plan.seccomp_plan.expect("seccomp plan present");
         assert!(seccomp.enforce_no_new_privs);
         assert_eq!(seccomp.target_arch, "riscv64");
-        assert_eq!(seccomp.denied_syscalls.len(), 16);
+        assert_eq!(
+            seccomp.denied_syscalls.len(),
+            mu_ci_isolation::DENIED_KERNEL_SURFACE_SYSCALLS.len()
+        );
     }
 
     #[tokio::test]
@@ -2695,28 +3125,31 @@ allow_spacemit_ai_thread: false
         )
         .is_err());
 
-        let work = Path::new("/tmp/mu-cd-unix-plan-test");
-        let argv = vec![OsString::from("/tmp/mu-cd-unix-plan-test/smoke_demo")];
-        let cfg = ItSandboxConfig {
-            allowlisted_env: env,
-            ..Default::default()
-        };
-        let (policy, _plan) = build_it_sandbox_plan(work, &argv, &cfg).unwrap();
-        assert!(
-            policy.read_paths.contains(&PathBuf::from("/run/k3")),
-            "validated unix socket parent dir must be granted in Landlock read_paths"
-        );
-        assert!(
-            !policy.read_paths.contains(&PathBuf::from("/run")),
-            "must grant ONLY validated parent dir, never /run"
-        );
-        assert!(
-            !policy.write_paths.contains(&PathBuf::from("/run/k3"))
-                && !policy
-                    .write_paths
-                    .contains(&PathBuf::from("/run/k3/worker.sock")),
-            "unix socket target must remain read-only (never added to write_paths)"
-        );
+        #[cfg(not(miri))]
+        {
+            let work = Path::new("/tmp/mu-cd-unix-plan-test");
+            let argv = vec![OsString::from("/tmp/mu-cd-unix-plan-test/smoke_demo")];
+            let cfg = ItSandboxConfig {
+                allowlisted_env: env,
+                ..Default::default()
+            };
+            let (policy, _plan) = build_it_sandbox_plan(work, &argv, &cfg).unwrap();
+            assert!(
+                policy.read_paths.contains(&PathBuf::from("/run/k3")),
+                "validated unix socket parent dir must be granted in Landlock read_paths"
+            );
+            assert!(
+                !policy.read_paths.contains(&PathBuf::from("/run")),
+                "must grant ONLY validated parent dir, never /run"
+            );
+            assert!(
+                !policy.write_paths.contains(&PathBuf::from("/run/k3"))
+                    && !policy
+                        .write_paths
+                        .contains(&PathBuf::from("/run/k3/worker.sock")),
+                "unix socket target must remain read-only (never added to write_paths)"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2752,5 +3185,103 @@ allow_spacemit_ai_thread: false
         .await
         .unwrap_err();
         assert!(err.contains("Warmup Unix socket readiness probe timed out"));
+    }
+
+    #[test]
+    fn test_parse_passwd_uid_gid() {
+        let passwd = "\
+root:x:0:0:root:/root:/bin/bash
+nobody:x:65534:65534:Kernel Overflow User:/nonexistent:/usr/sbin/nologin
+mu-cd-canary:x:987:986:MuCD Canary:/nonexistent:/usr/sbin/nologin
+";
+        assert_eq!(
+            parse_passwd_uid_gid(passwd, "mu-cd-canary"),
+            Some((987, 986))
+        );
+        assert_eq!(parse_passwd_uid_gid(passwd, "nobody"), Some((65534, 65534)));
+        assert_eq!(parse_passwd_uid_gid(passwd, "missing"), None);
+
+        let limits = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max stack size            8388608              unlimited            bytes
+Max locked memory         8388608              8388608              bytes
+";
+        assert_eq!(
+            parse_proc_limits_hard_memlock_bytes(limits),
+            Some(8_388_608)
+        );
+        assert_eq!(
+            parse_proc_limits_hard_memlock_bytes("Max locked memory unlimited unlimited bytes"),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_credential_staging_for_unprivileged_drop() {
+        let dir = tempdir().unwrap();
+        let secret_src = dir.path().join("canary-probe.key");
+        fs::write(&secret_src, b"test-key-material").unwrap();
+        ensure_dir_mode(&secret_src, 0o600).unwrap();
+
+        let sandbox_tmp = dir.path().join(".sandbox_tmp");
+        fs::create_dir_all(&sandbox_tmp).unwrap();
+        let cmd_path = dir.path().join("probe.sh");
+        fs::write(&cmd_path, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let env = vec![(
+            "MU_SMOKE_TLS_KEY_FILE".to_string(),
+            secret_src.to_string_lossy().into_owned(),
+        )];
+
+        // Using an unprivileged UID/GID that differs from current owner triggers staging into .sandbox_creds
+        let prepared = prepare_drop_uid_gid_paths(
+            dir.path(),
+            &cmd_path,
+            &sandbox_tmp,
+            &env,
+            Some((65_534, 65_534)),
+        )
+        .unwrap();
+        let creds_dir = prepared
+            .creds_dir
+            .expect("unreadable 0600 cred must be staged into .sandbox_creds");
+        let staged = PathBuf::from(&prepared.env[0].1);
+        assert!(staged.starts_with(&creds_dir));
+        assert_eq!(fs::read(&staged).unwrap(), b"test-key-material");
+        let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o440);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_default_child_exec_paths_include_runtime_linker_libs() {
+        let dir = tempdir().unwrap();
+        let bin = dir.path().join("mu-cd-agent");
+        fs::write(&bin, b"#!/bin/sh\necho mu-cd-agent 0.1.1\n").unwrap();
+        ensure_dir_mode(&bin, 0o755).unwrap();
+
+        let argv = vec![bin.as_os_str().to_os_string()];
+        let (policy, _) =
+            build_it_sandbox_plan(dir.path(), &argv, &ItSandboxConfig::default()).unwrap();
+        for required in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
+            assert!(
+                policy.exec_paths.iter().any(|p| p == Path::new(required)),
+                "IT exec_paths must contain {required}, got {:?}",
+                policy.exec_paths
+            );
+        }
+
+        let (_sandbox, upgrade_plan) = build_self_upgrade_version_plan(&bin).unwrap();
+        for required in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
+            assert!(
+                upgrade_plan
+                    .landlock_rules
+                    .iter()
+                    .any(|r| r.path == Path::new(required)
+                        && (r.access_mask & mu_ci_isolation::ACCESS_EXECUTE) != 0),
+                "Self-upgrade Landlock plan must grant execute on {required}"
+            );
+        }
     }
 }

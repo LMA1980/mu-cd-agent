@@ -11,7 +11,113 @@ use mu_cd_agent::{
     MuConDeAgent, MuConDeAgentConfig, SystemCommandRunner, SystemHealthProber,
     DEFAULT_CANARY_PROFILE_PATH, DEFAULT_HOST_CEILING_PATH,
 };
+use mu_ci_isolation::{apply_daemon_self_sandbox, DaemonSandboxSpec};
 use tracing_subscriber::EnvFilter;
+
+fn parse_bool_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !list.contains(&candidate) {
+        list.push(candidate);
+    }
+}
+
+fn build_agent_daemon_sandbox_spec(
+    config: &MuConDeAgentConfig,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> DaemonSandboxSpec {
+    let enforce_landlock = first_non_empty_var(
+        lookup,
+        &[
+            "MU_CD_AGENT_ENFORCE_LANDLOCK",
+            "MU_CD_ENFORCE_LANDLOCK",
+            "MUCONDE_ENFORCE_LANDLOCK",
+        ],
+    )
+    .map(|v| parse_bool_flag(&v))
+    .unwrap_or(cfg!(target_os = "linux"));
+
+    let mut read_paths = vec![
+        PathBuf::from("/usr"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/etc"),
+        PathBuf::from("/proc"),
+        PathBuf::from("/sys"),
+        PathBuf::from("/var/lib/mu-registry"),
+        PathBuf::from("/var/lib/muregist"),
+    ];
+    if let Some(ref cas_dir) = config.cas_blobs_dir {
+        push_unique_path(&mut read_paths, cas_dir.clone());
+    }
+    for tls_path in [
+        config.tls_ca_path.as_ref(),
+        config.tls_cert_path.as_ref(),
+        config.tls_key_path.as_ref(),
+        config.it_sandbox.host_ceiling_path.as_ref(),
+        config.it_sandbox.security_file_path.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(parent) = tls_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                push_unique_path(&mut read_paths, parent.to_path_buf());
+            }
+        }
+    }
+
+    let mut write_paths = vec![
+        PathBuf::from("/srv/mucd"),
+        PathBuf::from("/srv/muconde"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/var/www"),
+        PathBuf::from("/srv/www"),
+        PathBuf::from("/var/lib/mu-cd-agent"),
+        PathBuf::from("/run"),
+        PathBuf::from("/sys/fs/cgroup"),
+        PathBuf::from("/dev"),
+        PathBuf::from("/tmp"),
+    ];
+    push_unique_path(&mut write_paths, config.muconde_root.clone());
+
+    let mut exec_paths = vec![
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/usr/sbin"),
+        PathBuf::from("/sbin"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/usr/lib"),
+        PathBuf::from("/usr/lib64"),
+        PathBuf::from("/srv/mucd"),
+        PathBuf::from("/srv/muconde"),
+    ];
+    push_unique_path(&mut exec_paths, config.muconde_root.clone());
+
+    DaemonSandboxSpec {
+        service_name: "mu-cd-agent".to_string(),
+        memlock_limit_kb: 65_536,
+        enforce_landlock,
+        set_no_new_privs: true,
+        require_selinux: false,
+        require_apparmor: false,
+        read_paths,
+        write_paths,
+        exec_paths,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        scope_abstract_unix: false,
+        scope_signal: false,
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -35,6 +141,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env_lookup = |key: &str| std::env::var(key).ok();
     let config = build_agent_config_with(&env_lookup, |p| p.exists())?;
     let muconde_root = config.muconde_root.clone();
+
+    let sandbox_spec = build_agent_daemon_sandbox_spec(&config, &env_lookup);
+    let sandbox_report = apply_daemon_self_sandbox(&sandbox_spec)?;
+    tracing::info!(report = ?sandbox_report, "Applied mu-cd-agent startup self-sandbox");
 
     let runner = Arc::new(SystemCommandRunner::new());
     let prober = Arc::new(SystemHealthProber::new(runner.clone()).with_muconde_root(&muconde_root));
@@ -95,6 +205,16 @@ fn build_agent_config_with(
         ],
     )
     .map(PathBuf::from);
+    let require_tls = first_non_empty_var(
+        lookup,
+        &[
+            "MU_CD_AGENT_REQUIRE_TLS",
+            "MU_CD_REQUIRE_TLS",
+            "MUCONDE_REQUIRE_TLS",
+        ],
+    )
+    .map(|v| parse_bool_flag(&v))
+    .unwrap_or_else(|| tls_ca_path.is_some());
 
     let manifest_dir = first_non_empty_var(
         lookup,
@@ -216,6 +336,7 @@ fn build_agent_config_with(
         tls_ca_path,
         tls_cert_path,
         tls_key_path,
+        require_tls,
         default_warmup_timeout_secs: 30,
         required_consecutive_successes: 3,
         collector_addr,
@@ -504,5 +625,35 @@ mod tests {
             cfg_override.it_sandbox.security_file_path,
             Some(PathBuf::from("/custom/canary-profile.yml"))
         );
+    }
+
+    #[test]
+    fn test_require_tls_defaults_true_with_ca_and_sandbox_spec_paths() {
+        let with_ca = HashMap::from([("MUCONDE_TLS_CA_CERT", "/etc/muconde/tls/ca.crt")]);
+        let cfg = build_agent_config_with(&|k| with_ca.get(k).map(|s| (*s).to_string()), |_| false)
+            .unwrap();
+        assert!(cfg.require_tls);
+
+        let override_false = HashMap::from([
+            ("MUCONDE_TLS_CA_CERT", "/etc/muconde/tls/ca.crt"),
+            ("MUCONDE_REQUIRE_TLS", "false"),
+        ]);
+        let cfg_false =
+            build_agent_config_with(&|k| override_false.get(k).map(|s| (*s).to_string()), |_| {
+                false
+            })
+            .unwrap();
+        assert!(!cfg_false.require_tls);
+
+        let spec = build_agent_daemon_sandbox_spec(&cfg, &|_| None);
+        assert_eq!(spec.service_name, "mu-cd-agent");
+        assert_eq!(spec.memlock_limit_kb, 65_536);
+        assert!(spec.set_no_new_privs);
+        assert!(spec.write_paths.contains(&PathBuf::from("/srv/mucd")));
+        assert!(spec.write_paths.contains(&PathBuf::from("/srv/muconde")));
+        assert!(spec.write_paths.contains(&PathBuf::from("/sys/fs/cgroup")));
+        assert!(spec
+            .read_paths
+            .contains(&PathBuf::from("/var/lib/muregist")));
     }
 }
