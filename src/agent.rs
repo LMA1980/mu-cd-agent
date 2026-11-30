@@ -4407,6 +4407,10 @@ allowed_exec_prefixes:
   - /usr/bin
   - /bin
   - /usr/local/bin
+  - /usr/lib
+  - /usr/lib64
+  - /lib
+  - /lib64
   - {root}
 allowed_egress_cidrs:
   - "127.0.0.1/32"
