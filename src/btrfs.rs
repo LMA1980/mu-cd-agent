@@ -137,6 +137,7 @@ pub const ALLOWED_SERVICES: &[&str] = &[
     "muconsole",
     "mu-console",
     "mu-ci-web",
+    "mu-bench",
     "muregist",
     "muconde-agent",
     "muconde-controller",
@@ -168,7 +169,7 @@ pub const ALLOWED_SERVICES: &[&str] = &[
 pub fn is_static_web_service(service: &str) -> bool {
     matches!(
         service,
-        "muconsole" | "mu-console" | "action-runner-web" | "mu-ci-web"
+        "muconsole" | "mu-console" | "action-runner-web" | "mu-ci-web" | "mu-bench"
     )
 }
 
@@ -269,6 +270,10 @@ pub(crate) fn static_web_repo_candidates(service: &str) -> &'static [&'static st
         "action-runner-web" | "mu-ci-web" => &[
             "/var/lib/mu-ci-worker/workspace/repos/LMA1980/mu-ci-web",
             "/var/lib/action-runner/workspace/repos/LMA1980/mu-ci-web",
+        ],
+        "mu-bench" => &[
+            "/var/lib/mu-ci-worker/workspace/repos/LMA1980/mu-bench",
+            "/var/lib/action-runner/workspace/repos/LMA1980/mu-bench",
         ],
         _ => &[],
     }
@@ -1399,6 +1404,7 @@ mod tests {
         assert!(validate_service_name("muconsole").is_ok());
         assert!(validate_service_name("mu-console").is_ok());
         assert!(validate_service_name("mu-ci-web").is_ok());
+        assert!(validate_service_name("mu-bench").is_ok());
         assert!(validate_service_name("action-runner-web").is_ok());
         assert!(validate_service_name("muobserve").is_ok());
         assert!(validate_service_name("muobserve-collector").is_ok());
@@ -1406,6 +1412,7 @@ mod tests {
         assert!(validate_service_name("k3-manager").is_ok());
         assert!(is_static_web_service("muconsole"));
         assert!(is_static_web_service("mu-ci-web"));
+        assert!(is_static_web_service("mu-bench"));
         assert!(!is_static_web_service("mu-ci-worker"));
 
         // Path traversal attempts
@@ -1814,8 +1821,31 @@ mod tests {
             .unwrap();
         assert!(web_ci_idx < web_ar_idx);
 
+        let bench_repos = static_web_repo_candidates("mu-bench");
+        assert_eq!(
+            bench_repos,
+            &[
+                "/var/lib/mu-ci-worker/workspace/repos/LMA1980/mu-bench",
+                "/var/lib/action-runner/workspace/repos/LMA1980/mu-bench",
+            ]
+        );
+        assert!(bench_repos.iter().all(|p| !p.starts_with("/home/")));
+        let bench_ci_idx = bench_repos
+            .iter()
+            .position(|p| p.contains("/var/lib/mu-ci-worker/"))
+            .unwrap();
+        let bench_ar_idx = bench_repos
+            .iter()
+            .position(|p| p.contains("/var/lib/action-runner/"))
+            .unwrap();
+        assert!(bench_ci_idx < bench_ar_idx);
+
         assert_eq!(
             candidate_systemd_units("mu-console"),
+            vec!["nginx.service".to_string()]
+        );
+        assert_eq!(
+            candidate_systemd_units("mu-bench"),
             vec!["nginx.service".to_string()]
         );
         assert_eq!(
