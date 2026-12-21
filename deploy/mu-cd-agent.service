@@ -45,7 +45,7 @@ AmbientCapabilities=
 SELinuxContext=-system_u:system_r:mu_cd_agent_t:s0
 AppArmorProfile=-usr.local.bin.mu-cd-agent
 
-ReadWritePaths=/var/lib/mu-cd-agent
+ReadWritePaths=/var/lib/mu-cd-agent -/srv/mucd/staging -/srv/mucd/.it-staging
 InaccessiblePaths=/etc/shadow -/proc/set_ai_thread
 
 [Install]

@@ -379,6 +379,7 @@ fn validate_web_dest_path(service: &str, web_root: &str) -> Result<(), AgentErro
     let allowed_leaf = match service {
         "mu-console" | "muconsole" => matches!(leaf, "mu-console" | "muconsole"),
         "mu-ci-web" | "action-runner-web" => matches!(leaf, "mu-ci-web" | "action-runner-web"),
+        "mu-bench" => leaf == "mu-bench",
         _ => false,
     };
     if !allowed_leaf {
@@ -1190,6 +1191,28 @@ mod tests {
             }],
         );
         assert!(validate_actuation_request(&bad_web, "mu-console").is_err());
+
+        let ok_bench = ActuationRequest::new(
+            "mu-bench",
+            vec![ActuatorOp::SyncStaticWeb {
+                root: "/srv/mucd".to_string(),
+                slot: "@a".to_string(),
+                web_root: "/var/www/mu-bench".to_string(),
+                sha256: None,
+            }],
+        );
+        assert!(validate_actuation_request(&ok_bench, "mu-bench").is_ok());
+
+        let bad_bench = ActuationRequest::new(
+            "mu-bench",
+            vec![ActuatorOp::SyncStaticWeb {
+                root: "/srv/mucd".to_string(),
+                slot: "@a".to_string(),
+                web_root: "/var/www/mu-console".to_string(),
+                sha256: None,
+            }],
+        );
+        assert!(validate_actuation_request(&bad_bench, "mu-bench").is_err());
     }
 
     #[test]
