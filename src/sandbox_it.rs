@@ -1372,6 +1372,43 @@ pub(crate) fn parse_passwd_uid_gid(passwd_contents: &str, username: &str) -> Opt
     None
 }
 
+/// Parses a `groupname:...:gid:...` line from `/etc/group`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_group_gid(group_contents: &str, group_name: &str) -> Option<u32> {
+    for line in group_contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split(':');
+        let name = fields.next()?;
+        if name != group_name {
+            continue;
+        }
+        let _pw = fields.next()?;
+        return fields.next()?.parse::<u32>().ok();
+    }
+    None
+}
+
+/// Resolves the numeric GID for `MU_CD_CANARY_GROUP` (defaulting to `mu-cd-canary`)
+/// from `/etc/group` on Linux. Returns `None` on non-Linux hosts or under Miri.
+pub(crate) fn resolve_canary_group_gid() -> Option<u32> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        let group_name = std::env::var("MU_CD_CANARY_GROUP")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CANARY_GROUP.to_string());
+        let group_contents = fs::read_to_string("/etc/group").ok()?;
+        parse_group_gid(&group_contents, group_name.trim())
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    {
+        None
+    }
+}
+
 /// Resolves an unprivileged `(uid, gid)` pair (`mu-cd-canary` or fallback `nobody` `65534:65534`)
 /// on Linux when the current process runs with effective UID `0`.
 ///
@@ -1600,6 +1637,24 @@ fn prepare_drop_uid_gid_paths(
 ) -> Result<PreparedDropPaths, AgentError> {
     let mut resolved_env = allowlisted_env.to_vec();
     let Some((uid, gid)) = drop_uid_gid else {
+        let _ = ensure_dir_mode(work_dir, 0o750);
+        let _ = ensure_dir_mode(sandbox_tmp, 0o770);
+        #[cfg(unix)]
+        if let Some(canary_gid) = resolve_canary_group_gid() {
+            let _ = std::os::unix::fs::chown(work_dir, None, Some(canary_gid));
+            let _ = std::os::unix::fs::chown(sandbox_tmp, None, Some(canary_gid));
+        }
+        if let Some(cmd_parent) = command_path.parent() {
+            if cmd_parent.starts_with(work_dir) {
+                let mut cur = cmd_parent;
+                while cur != work_dir {
+                    let _ = ensure_dir_mode(cur, 0o755);
+                    let Some(next) = cur.parent() else { break };
+                    cur = next;
+                }
+            }
+        }
+        let _ = ensure_dir_mode(command_path, 0o755);
         return Ok(PreparedDropPaths {
             env: resolved_env,
             creds_dir: None,
@@ -1928,10 +1983,24 @@ pub fn write_sandbox_launch_request_file(
         uuid::Uuid::new_v4().simple()
     ));
     fs::write(&req_path, &payload)?;
-    ensure_dir_mode(&req_path, 0o600)?;
-    #[cfg(unix)]
     if let Some((uid, gid)) = plan.drop_uid_gid {
-        let _ = std::os::unix::fs::chown(&req_path, Some(uid), Some(gid));
+        ensure_dir_mode(&req_path, 0o600)?;
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::chown(&req_path, Some(uid), Some(gid));
+        }
+    } else {
+        #[cfg(unix)]
+        let chowned_to_canary = if let Some(canary_gid) = resolve_canary_group_gid() {
+            let _ = std::os::unix::fs::chown(&req_path, None, Some(canary_gid));
+            true
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let chowned_to_canary = false;
+        let mode = if chowned_to_canary { 0o640 } else { 0o600 };
+        ensure_dir_mode(&req_path, mode)?;
     }
     Ok(req_path)
 }
@@ -3829,6 +3898,55 @@ Max locked memory         8388608              8388608              bytes
             serde_json::from_slice(&fs::read(&req_path).unwrap()).unwrap();
         assert_eq!(parsed.drop_uid_gid, None);
         assert_eq!(parsed.max_pids_rlimit, Some(_policy.max_pids));
+        let _ = fs::remove_file(&req_path);
+    }
+
+    #[test]
+    fn test_parse_group_gid() {
+        let sample = "\
+# comment line
+root:x:0:
+mu-cd-agent:x:982:
+mu-cd-canary:x:981:mu-cd-agent
+";
+        assert_eq!(parse_group_gid(sample, "mu-cd-canary"), Some(981));
+        assert_eq!(parse_group_gid(sample, "mu-cd-agent"), Some(982));
+        assert_eq!(parse_group_gid(sample, "missing"), None);
+        assert_eq!(parse_group_gid("bad:x:notanumber:", "bad"), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_write_sandbox_launch_request_file_non_root_permissions() {
+        let dir = tempdir().unwrap();
+        let sandbox_tmp = dir.path().join(".sandbox_tmp");
+        let cmd_path = dir.path().join("probe.sh");
+        fs::write(&cmd_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        ensure_dir_mode(&cmd_path, 0o755).unwrap();
+
+        let (policy, mut plan) = build_it_sandbox_plan(
+            dir.path(),
+            &[cmd_path.into_os_string()],
+            &ItSandboxConfig::default(),
+        )
+        .unwrap();
+        plan.drop_uid_gid = None;
+
+        let req_path = write_sandbox_launch_request_file(
+            &sandbox_tmp,
+            &plan,
+            Path::new(DEFAULT_SET_AI_THREAD_PATH),
+            policy.max_pids,
+        )
+        .unwrap();
+        let mode = fs::metadata(&req_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o007, 0);
+        let expected_mode = if resolve_canary_group_gid().is_some() {
+            0o640
+        } else {
+            0o600
+        };
+        assert_eq!(mode, expected_mode);
         let _ = fs::remove_file(&req_path);
     }
 }

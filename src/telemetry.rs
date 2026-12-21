@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 pub const DEFAULT_COLLECTOR_ADDR: &str = "127.0.0.1:4319";
 
 /// Canonical service name emitted on `MuConDe-agent` spans and metrics.
-pub const AGENT_SERVICE_NAME: &str = "muconde-agent";
+pub const AGENT_SERVICE_NAME: &str = "mu-cd-agent";
 
 /// Current timestamp in nanoseconds since Unix epoch.
 #[must_use]

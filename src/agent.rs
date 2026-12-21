@@ -216,14 +216,22 @@ impl EphemeralUnpackDir {
             })
             .collect();
         let staging_parent = muconde_root.join(".it-staging");
+        let parent_existed = staging_parent.exists();
         let dir = staging_parent.join(format!("{}-{}", safe_dep, uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ =
-                std::fs::set_permissions(&staging_parent, std::fs::Permissions::from_mode(0o750));
+            if !parent_existed {
+                let _ = std::fs::set_permissions(
+                    &staging_parent,
+                    std::fs::Permissions::from_mode(0o750),
+                );
+            }
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750));
+            if let Some(canary_gid) = crate::sandbox_it::resolve_canary_group_gid() {
+                let _ = std::os::unix::fs::chown(&dir, None, Some(canary_gid));
+            }
         }
         Ok(Self(dir))
     }

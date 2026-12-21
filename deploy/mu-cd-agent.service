@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=mu-cd-agent
 Group=mu-cd-agent
+SupplementaryGroups=mu-cd-canary
 StateDirectory=mu-cd-agent
 StateDirectoryMode=0750
 WorkingDirectory=/var/lib/mu-cd-agent
