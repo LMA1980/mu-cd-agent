@@ -38,12 +38,12 @@ use crate::gate::{
 };
 use crate::manifest::{AbRulesConfig, DeploymentConfig, MuCdManifest};
 use crate::sandbox_it::{
-    build_it_sandbox_plan, build_self_upgrade_version_plan, extract_scenario_tcp_endpoints,
-    extract_scenario_unix_sockets, resolve_gate_plan_with_base, run_prepared_sandbox_command,
-    sanitize_and_bound_log_excerpt, unpack_verified_it_archive, validate_allowlisted_env,
-    validate_ro_mounts, validate_scenario_args, validate_sha256_digest,
-    wait_for_tcp_endpoints_ready, wait_for_unix_sockets_ready, DiscoveredItTest, ItArchiveFetcher,
-    ItSandboxConfig, KernelSandboxedExecutor, RegistryAndCasFetcher, SandboxedCommandExecutor,
+    build_it_sandbox_plan, extract_scenario_tcp_endpoints, extract_scenario_unix_sockets,
+    resolve_gate_plan_with_base, run_self_upgrade_version_check, sanitize_and_bound_log_excerpt,
+    unpack_verified_it_archive, validate_allowlisted_env, validate_ro_mounts,
+    validate_scenario_args, validate_sha256_digest, wait_for_tcp_endpoints_ready,
+    wait_for_unix_sockets_ready, DiscoveredItTest, ItArchiveFetcher, ItSandboxConfig,
+    KernelSandboxedExecutor, RegistryAndCasFetcher, SandboxedCommandExecutor,
     SandboxedCommandOutcome, UnpackedItBundle, MAX_IT_SANDBOX_PIDS, MAX_LOG_EXCERPT_BYTES,
     TCP_WARMUP_POLL_INTERVAL,
 };
@@ -845,14 +845,12 @@ fn claim_pending_self_upgrade(path: &Path) -> Result<Option<PendingSelfUpgrade>,
     Ok(Some(pending))
 }
 
-async fn validate_self_upgrade_binary(bin_path: &Path, timeout: Duration) -> Result<(), String> {
-    let (sandbox, plan) = build_self_upgrade_version_plan(bin_path).map_err(|e| {
-        format!(
-            "Failed preparing KernelSandbox for self-upgrade binary '{}': {e}",
-            bin_path.display()
-        )
-    })?;
-    let outcome = run_prepared_sandbox_command(&sandbox, &plan, timeout)
+async fn validate_self_upgrade_binary(
+    cd_root: &Path,
+    bin_path: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let outcome = run_self_upgrade_version_check(cd_root, bin_path, timeout)
         .await
         .map_err(|e| {
             format!(
@@ -2647,8 +2645,12 @@ impl MuConDeAgent {
         )?;
 
         if let Some(ref installed_bin) = swap_receipt.installed_binary_path {
-            if let Err(err_msg) =
-                validate_self_upgrade_binary(installed_bin, SELF_UPGRADE_VERSION_TIMEOUT).await
+            if let Err(err_msg) = validate_self_upgrade_binary(
+                &self.config.muconde_root,
+                installed_bin,
+                SELF_UPGRADE_VERSION_TIMEOUT,
+            )
+            .await
             {
                 let rb_start = Instant::now();
                 let _ = self.slot_manager.restore_slot_without_restart(
