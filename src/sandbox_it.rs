@@ -2165,6 +2165,103 @@ pub(crate) async fn run_prepared_sandbox_command(
     }
 }
 
+/// Executes a self-upgrade `--version` probe inside a Polkit-authorized transient
+/// `systemd-run --system` canary unit for production CD roots (`/srv/mucd`, `/srv/muconde`)
+/// when available, avoiding direct in-process `mu-sandbox-exec` execution under daemon
+/// `NoNewPrivileges=yes` / `RestrictNamespaces=yes` / AppArmor `rPx` constraints.
+pub(crate) async fn run_self_upgrade_version_check(
+    cd_root: &Path,
+    bin_path: &Path,
+    timeout: Duration,
+) -> Result<SandboxedCommandOutcome, AgentError> {
+    let (sandbox, plan) = build_self_upgrade_version_plan(bin_path)?;
+
+    if can_use_transient_canary_unit() && crate::slot::is_production_cd_root(cd_root) {
+        let staging_dir = cd_root
+            .join(".it-staging")
+            .join(format!(".self-upgrade-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&staging_dir)?;
+        let _ = ensure_dir_mode(&staging_dir, 0o750);
+        #[cfg(unix)]
+        if let Some(canary_gid) = resolve_canary_group_gid() {
+            let _ = std::os::unix::fs::chown(&staging_dir, None, Some(canary_gid));
+        }
+
+        let canary_user = std::env::var("MU_CD_CANARY_USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CANARY_USER.to_string());
+        let canary_group = std::env::var("MU_CD_CANARY_GROUP")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CANARY_GROUP.to_string());
+        let unit_name = format!("mu-cd-canary-{}", uuid::Uuid::new_v4());
+        let mut request_file: Option<PathBuf> = None;
+
+        let outcome = async {
+            let wrapped_argv =
+                if let Some(sandbox_exec) = mu_ci_isolation::resolve_mu_sandbox_exec_bin() {
+                    let req_path = write_sandbox_launch_request_file(
+                        &staging_dir,
+                        &plan,
+                        Path::new(DEFAULT_SET_AI_THREAD_PATH),
+                        64,
+                    )?;
+                    request_file = Some(req_path.clone());
+                    vec![
+                        sandbox_exec.into_os_string(),
+                        OsString::from("--request-file"),
+                        req_path.into_os_string(),
+                    ]
+                } else {
+                    plan.argv.clone()
+                };
+            let systemd_args = build_canary_systemd_run_args_with_memlock(
+                &unit_name,
+                &canary_user,
+                &canary_group,
+                &[],
+                512,
+                64,
+                plan.memlock_bytes,
+                Path::new(DEFAULT_SET_AI_THREAD_PATH).exists(),
+                None,
+                &plan.env_overrides,
+                &wrapped_argv,
+            )?;
+            let mut cmd = tokio::process::Command::new("systemd-run");
+            cmd.args(&systemd_args);
+            cmd.kill_on_drop(true);
+            match tokio::time::timeout(timeout, cmd.output()).await {
+                Ok(Ok(output)) => Ok(SandboxedCommandOutcome::Completed(output)),
+                Ok(Err(io_err)) => Err(AgentError::SandboxViolation(format!(
+                    "Failed to launch transient canary unit '{unit_name}': {io_err}"
+                ))),
+                Err(_) => {
+                    let _ = std::process::Command::new("systemctl")
+                        .args([
+                            "--system",
+                            "--no-ask-password",
+                            "stop",
+                            &format!("{unit_name}.service"),
+                        ])
+                        .output();
+                    Ok(SandboxedCommandOutcome::TimedOut)
+                }
+            }
+        }
+        .await;
+
+        if let Some(req_path) = request_file {
+            let _ = fs::remove_file(req_path);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        return outcome;
+    }
+
+    run_prepared_sandbox_command(&sandbox, &plan, timeout).await
+}
+
 /// Default `KernelSandbox` command executor validating the `MuIsolation` execution plan
 /// (`max_pids <= 256`, Landlock, namespace flags, seccomp-BPF, memlock cap) and running
 /// each test directly via `KernelSandbox::prepare_std_command` + `CgroupV2Isolator`.
@@ -4109,5 +4206,34 @@ mu-cd-canary:x:981:mu-cd-agent
         };
         assert_eq!(mode, expected_mode);
         let _ = fs::remove_file(&req_path);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_run_self_upgrade_version_check_non_prod_root() {
+        let dir = tempdir().unwrap();
+        let ok_bin = dir.path().join("mu-cd-agent-ok");
+        fs::write(&ok_bin, b"#!/bin/sh\necho mu-cd-agent 0.1.1\nexit 0\n").unwrap();
+        ensure_dir_mode(&ok_bin, 0o755).unwrap();
+
+        match run_self_upgrade_version_check(dir.path(), &ok_bin, Duration::from_secs(5))
+            .await
+            .unwrap()
+        {
+            SandboxedCommandOutcome::Completed(out) => assert!(out.status.success()),
+            SandboxedCommandOutcome::TimedOut => panic!("expected passing probe, got timeout"),
+        }
+
+        let bad_bin = dir.path().join("mu-cd-agent-bad");
+        fs::write(&bad_bin, b"#!/bin/sh\necho invalid >&2\nexit 1\n").unwrap();
+        ensure_dir_mode(&bad_bin, 0o755).unwrap();
+
+        match run_self_upgrade_version_check(dir.path(), &bad_bin, Duration::from_secs(5))
+            .await
+            .unwrap()
+        {
+            SandboxedCommandOutcome::Completed(out) => assert!(!out.status.success()),
+            SandboxedCommandOutcome::TimedOut => panic!("expected failing probe, got timeout"),
+        }
     }
 }
