@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use mu_cd_agent::slot::default_cd_root_with;
 use mu_cd_agent::{
-    builtin_catalog, first_non_empty_var, IntegrationTestSelection, ItSandboxConfig, MuCdManifest,
-    MuConDeAgent, MuConDeAgentConfig, SystemCommandRunner, SystemHealthProber,
+    builtin_catalog, first_non_empty_var, resolve_actuator_mode, resolve_request_dir_with,
+    ActuatorMode, IntegrationTestSelection, ItSandboxConfig, MuCdManifest, MuConDeAgent,
+    MuConDeAgentConfig, PolkitActuator, SystemCommandRunner, SystemHealthProber,
     DEFAULT_CANARY_PROFILE_PATH, DEFAULT_HOST_CEILING_PATH,
 };
 use mu_ci_isolation::{apply_daemon_self_sandbox, DaemonSandboxSpec};
@@ -27,9 +28,10 @@ fn push_unique_path(list: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
-fn build_agent_daemon_sandbox_spec(
+fn build_agent_daemon_sandbox_spec_for_mode(
     config: &MuConDeAgentConfig,
     lookup: &dyn Fn(&str) -> Option<String>,
+    actuator_mode: ActuatorMode,
 ) -> DaemonSandboxSpec {
     let enforce_landlock = first_non_empty_var(
         lookup,
@@ -53,6 +55,11 @@ fn build_agent_daemon_sandbox_spec(
         PathBuf::from("/var/lib/mu-registry"),
         PathBuf::from("/var/lib/muregist"),
     ];
+    if actuator_mode == ActuatorMode::Polkit {
+        push_unique_path(&mut read_paths, PathBuf::from("/srv/mucd"));
+        push_unique_path(&mut read_paths, PathBuf::from("/srv/muconde"));
+        push_unique_path(&mut read_paths, PathBuf::from("/run"));
+    }
     if let Some(ref cas_dir) = config.cas_blobs_dir {
         push_unique_path(&mut read_paths, cas_dir.clone());
     }
@@ -73,19 +80,28 @@ fn build_agent_daemon_sandbox_spec(
         }
     }
 
-    let mut write_paths = vec![
-        PathBuf::from("/srv/mucd"),
-        PathBuf::from("/srv/muconde"),
-        PathBuf::from("/usr/local/bin"),
-        PathBuf::from("/var/www"),
-        PathBuf::from("/srv/www"),
-        PathBuf::from("/var/lib/mu-cd-agent"),
-        PathBuf::from("/run"),
-        PathBuf::from("/sys/fs/cgroup"),
-        PathBuf::from("/dev"),
-        PathBuf::from("/tmp"),
-    ];
-    push_unique_path(&mut write_paths, config.muconde_root.clone());
+    let mut write_paths = match actuator_mode {
+        ActuatorMode::Polkit => vec![
+            PathBuf::from("/var/lib/mu-cd-agent"),
+            PathBuf::from("/run/dbus"),
+            PathBuf::from("/tmp"),
+        ],
+        ActuatorMode::Direct => vec![
+            PathBuf::from("/srv/mucd"),
+            PathBuf::from("/srv/muconde"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/var/www"),
+            PathBuf::from("/srv/www"),
+            PathBuf::from("/var/lib/mu-cd-agent"),
+            PathBuf::from("/run"),
+            PathBuf::from("/sys/fs/cgroup"),
+            PathBuf::from("/dev"),
+            PathBuf::from("/tmp"),
+        ],
+    };
+    if actuator_mode == ActuatorMode::Direct {
+        push_unique_path(&mut write_paths, config.muconde_root.clone());
+    }
 
     let mut exec_paths = vec![
         PathBuf::from("/usr/local/bin"),
@@ -142,13 +158,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = build_agent_config_with(&env_lookup, |p| p.exists())?;
     let muconde_root = config.muconde_root.clone();
 
-    let sandbox_spec = build_agent_daemon_sandbox_spec(&config, &env_lookup);
+    let actuator_mode = resolve_actuator_mode();
+    let sandbox_spec =
+        build_agent_daemon_sandbox_spec_for_mode(&config, &env_lookup, actuator_mode);
     let sandbox_report = apply_daemon_self_sandbox(&sandbox_spec)?;
-    tracing::info!(report = ?sandbox_report, "Applied mu-cd-agent startup self-sandbox");
+    tracing::info!(
+        report = ?sandbox_report,
+        actuator_mode = ?actuator_mode,
+        "Applied mu-cd-agent startup self-sandbox"
+    );
 
     let runner = Arc::new(SystemCommandRunner::new());
     let prober = Arc::new(SystemHealthProber::new(runner.clone()).with_muconde_root(&muconde_root));
-    let agent = MuConDeAgent::new(config, runner, prober);
+    let mut agent = MuConDeAgent::new(config, runner.clone(), prober);
+    if actuator_mode == ActuatorMode::Polkit {
+        let request_dir = resolve_request_dir_with(&env_lookup);
+        let actuator = Arc::new(PolkitActuator::new(request_dir, runner));
+        agent = agent.with_actuator(actuator);
+    }
 
     agent.run().await?;
 
@@ -645,7 +672,7 @@ mod tests {
             .unwrap();
         assert!(!cfg_false.require_tls);
 
-        let spec = build_agent_daemon_sandbox_spec(&cfg, &|_| None);
+        let spec = build_agent_daemon_sandbox_spec_for_mode(&cfg, &|_| None, ActuatorMode::Direct);
         assert_eq!(spec.service_name, "mu-cd-agent");
         assert_eq!(spec.memlock_limit_kb, 65_536);
         assert!(spec.set_no_new_privs);
@@ -655,5 +682,20 @@ mod tests {
         assert!(spec
             .read_paths
             .contains(&PathBuf::from("/var/lib/muregist")));
+
+        let polkit_spec =
+            build_agent_daemon_sandbox_spec_for_mode(&cfg, &|_| None, ActuatorMode::Polkit);
+        assert!(polkit_spec
+            .write_paths
+            .contains(&PathBuf::from("/var/lib/mu-cd-agent")));
+        assert!(!polkit_spec
+            .write_paths
+            .contains(&PathBuf::from("/srv/mucd")));
+        assert!(!polkit_spec
+            .write_paths
+            .contains(&PathBuf::from("/usr/local/bin")));
+        assert!(!polkit_spec
+            .write_paths
+            .contains(&PathBuf::from("/sys/fs/cgroup")));
     }
 }

@@ -16,8 +16,9 @@ use flate2::read::GzDecoder;
 use mu_ci_isolation::{
     normalize_clean_path, resolve_effective_policy, CgroupEnforcementMode, DesiredProfileConfig,
     DesiredSecurityFile, EffectiveSandboxPolicy, HostCeilingConfig, IsolationBackend,
-    KernelSandbox, NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan, TaskSandboxConfig,
-    DEFAULT_SET_AI_THREAD_PATH, MAX_K3_MEMLOCK_KB, READ_ACCESS,
+    KernelSandbox, NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan,
+    SandboxLaunchRequest, TaskSandboxConfig, DEFAULT_ISOLATION_SLICE, DEFAULT_SET_AI_THREAD_PATH,
+    MAX_K3_MEMLOCK_KB, READ_ACCESS,
 };
 use mu_observable_ipc::{DeterministicSecretRedactor, SecretRedactor};
 use serde::{Deserialize, Serialize};
@@ -1611,11 +1612,11 @@ fn prepare_drop_uid_gid_paths(
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == ".it-staging")
         {
-            let _ = ensure_dir_mode(parent, 0o755);
+            let _ = ensure_dir_mode(parent, 0o750);
         }
     }
-    let _ = ensure_dir_mode(work_dir, 0o755);
-    let _ = ensure_dir_mode(sandbox_tmp, 0o700);
+    let _ = ensure_dir_mode(work_dir, 0o750);
+    let _ = ensure_dir_mode(sandbox_tmp, 0o770);
     #[cfg(unix)]
     {
         let _ = std::os::unix::fs::chown(sandbox_tmp, Some(uid), Some(gid));
@@ -1743,7 +1744,197 @@ fn running_inside_confined_sandbox() -> bool {
     }
 }
 
-/// Prepares and runs a child command via `KernelSandbox::prepare_std_command` + `CgroupV2Isolator`,
+/// Default unprivileged canary system user and group for transient `systemd-run` units.
+pub const DEFAULT_CANARY_USER: &str = "mu-cd-canary";
+pub const DEFAULT_CANARY_GROUP: &str = "mu-cd-canary";
+
+/// Default slice confining transient canary units.
+pub const DEFAULT_CANARY_SLICE: &str = DEFAULT_ISOLATION_SLICE;
+
+/// Builds validated `systemd-run --system` arguments for a `polkit`-gated transient canary unit
+/// wrapping `mu-sandbox-exec` (or target command), enforcing `User=mu-cd-canary`,
+/// `NoNewPrivileges=yes`, `IPAddressDeny=any`, allowlisted `IPAddressAllow=<cidr>`,
+/// bounded `MemoryMax`, `MemorySwapMax=0`, and `TasksMax <= 256`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_canary_systemd_run_args(
+    unit_name: &str,
+    canary_user: &str,
+    canary_group: &str,
+    allowed_cidrs: &[String],
+    max_memory_mb: u64,
+    max_pids: u32,
+    working_dir: Option<&Path>,
+    env_overrides: &BTreeMap<String, String>,
+    command_argv: &[OsString],
+) -> Result<Vec<OsString>, AgentError> {
+    if !unit_name.starts_with("mu-cd-canary-")
+        || unit_name.contains("..")
+        || unit_name.contains('/')
+        || !unit_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(AgentError::SandboxViolation(format!(
+            "Invalid transient canary unit name '{unit_name}'"
+        )));
+    }
+    if canary_user.is_empty()
+        || canary_user == "root"
+        || canary_user == "0"
+        || canary_group.is_empty()
+        || canary_group == "root"
+        || canary_group == "0"
+    {
+        return Err(AgentError::SandboxViolation(
+            "Transient canary unit must run as a non-root user and group".to_string(),
+        ));
+    }
+    if command_argv.is_empty() {
+        return Err(AgentError::SandboxViolation(
+            "Cannot build transient canary unit with empty argv".to_string(),
+        ));
+    }
+    let bounded_pids = max_pids.clamp(1, MAX_IT_SANDBOX_PIDS);
+    let bounded_mem_mb = max_memory_mb.max(64);
+
+    let mut args: Vec<OsString> = vec![
+        OsString::from("--system"),
+        OsString::from("--wait"),
+        OsString::from("--pipe"),
+        OsString::from("--collect"),
+        OsString::from("--quiet"),
+        OsString::from(format!("--unit={unit_name}")),
+        OsString::from(format!("--slice={DEFAULT_CANARY_SLICE}")),
+        OsString::from("-p"),
+        OsString::from(format!("User={canary_user}")),
+        OsString::from("-p"),
+        OsString::from(format!("Group={canary_group}")),
+        OsString::from("-p"),
+        OsString::from("NoNewPrivileges=yes"),
+        OsString::from("-p"),
+        OsString::from("PrivateDevices=yes"),
+        OsString::from("-p"),
+        OsString::from("ProtectSystem=strict"),
+        OsString::from("-p"),
+        OsString::from("ProtectHome=yes"),
+        OsString::from("-p"),
+        OsString::from("InaccessiblePaths=/etc/mu-cd-agent /etc/muconde /var/lib/mu-cd-agent -/proc/set_ai_thread"),
+        OsString::from("-p"),
+        OsString::from("IPAddressDeny=any"),
+    ];
+
+    for cidr in allowed_cidrs {
+        let trimmed = cidr.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains(char::is_whitespace)
+            || trimmed.eq_ignore_ascii_case("any")
+            || trimmed == "0.0.0.0/0"
+            || trimmed == "::/0"
+        {
+            return Err(AgentError::SandboxViolation(format!(
+                "Refusing overly broad or invalid IPAddressAllow CIDR '{cidr}'"
+            )));
+        }
+        args.push(OsString::from("-p"));
+        args.push(OsString::from(format!("IPAddressAllow={trimmed}")));
+    }
+
+    args.push(OsString::from("-p"));
+    args.push(OsString::from(format!("MemoryMax={bounded_mem_mb}M")));
+    args.push(OsString::from("-p"));
+    args.push(OsString::from("MemorySwapMax=0"));
+    args.push(OsString::from("-p"));
+    args.push(OsString::from(format!("TasksMax={bounded_pids}")));
+
+    if let Some(wd) = working_dir {
+        args.push(OsString::from("-p"));
+        args.push(OsString::from(format!("WorkingDirectory={}", wd.display())));
+    }
+    for (k, v) in env_overrides {
+        if !k.contains('\0') && !v.contains('\0') && !k.contains('=') {
+            args.push(OsString::from(format!("--setenv={k}={v}")));
+        }
+    }
+
+    args.push(OsString::from("--"));
+    for part in command_argv {
+        args.push(part.clone());
+    }
+    Ok(args)
+}
+
+/// Checks whether a `polkit`-gated transient `systemd-run --system` launch is usable on this host.
+/// Returns `false` when non-Linux, explicitly disabled, missing system D-Bus, missing
+/// `systemd-run`, or missing the `mu-cd-canary` system account (clean test fallback).
+pub(crate) fn can_use_transient_canary_unit() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var("MU_CD_CANARY_SYSTEMD_RUN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+        {
+            return false;
+        }
+        if !Path::new("/run/dbus/system_bus_socket").exists() {
+            return false;
+        }
+        if !Path::new("/usr/bin/systemd-run").is_file() && !Path::new("/bin/systemd-run").is_file()
+        {
+            return false;
+        }
+        let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+        let canary_user = std::env::var("MU_CD_CANARY_USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CANARY_USER.to_string());
+        parse_passwd_uid_gid(&passwd, &canary_user).is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Serializes a [`SandboxExecutionPlan`] into a `0600` JSON `SandboxLaunchRequest` file
+/// for `mu-sandbox-exec --request-file <path>` and returns its path.
+///
+/// The caller must remove the returned file after child exit or timeout.
+pub fn write_sandbox_launch_request_file(
+    sandbox_tmp: &Path,
+    plan: &SandboxExecutionPlan,
+    proc_ai_thread_path: &Path,
+    max_pids: u32,
+) -> Result<PathBuf, AgentError> {
+    let mut launch_req = SandboxLaunchRequest::from_plan(
+        plan,
+        proc_ai_thread_path.to_path_buf(),
+        None,
+        false,
+        Some(max_pids.clamp(1, MAX_IT_SANDBOX_PIDS)),
+    )
+    .map_err(|e| AgentError::SandboxViolation(e.to_string()))?;
+    // The transient systemd-run unit enforces User=/Group= drop before execve.
+    launch_req.drop_uid_gid = None;
+    let payload = serde_json::to_vec(&launch_req)
+        .map_err(|e| AgentError::Serialization(format!("SandboxLaunchRequest JSON encode: {e}")))?;
+    fs::create_dir_all(sandbox_tmp)?;
+    let req_path = sandbox_tmp.join(format!(
+        ".sandbox-req-{}.json",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&req_path, &payload)?;
+    ensure_dir_mode(&req_path, 0o600)?;
+    #[cfg(unix)]
+    if let Some((uid, gid)) = plan.drop_uid_gid {
+        let _ = std::os::unix::fs::chown(&req_path, Some(uid), Some(gid));
+    }
+    Ok(req_path)
+}
+
+/// Prepares and runs a child command via `polkit`-gated `systemd-run --system` transient unit
+/// when available (wrapping `mu-sandbox-exec` if present), otherwise falling back to
+/// `KernelSandbox::prepare_std_command` + `CgroupV2Isolator`.
 /// enforcing `cgroup.kill` and cgroup directory cleanup on both completion and timeout.
 pub(crate) async fn run_prepared_sandbox_command(
     sandbox: &KernelSandbox,
@@ -1900,7 +2091,76 @@ impl SandboxedCommandExecutor for KernelSandboxedExecutor {
 
         let sandbox = KernelSandbox::with_proc_ai_thread_path(&sandbox_cfg.proc_ai_thread_path);
         let started = Instant::now();
-        let run_res = run_prepared_sandbox_command(&sandbox, &execution_plan, timeout).await;
+        let run_res = if can_use_transient_canary_unit() {
+            let allowed_cidrs = match &effective_policy.network_mode {
+                NetworkEgressMode::Offline => Vec::new(),
+                NetworkEgressMode::RestrictedCidrs(cidrs) => cidrs.clone(),
+            };
+            let canary_user = std::env::var("MU_CD_CANARY_USER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CANARY_USER.to_string());
+            let canary_group = std::env::var("MU_CD_CANARY_GROUP")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CANARY_GROUP.to_string());
+            let unit_name = format!("mu-cd-canary-{}", uuid::Uuid::new_v4());
+            let mut request_file: Option<PathBuf> = None;
+            let wrapped_argv =
+                if let Some(sandbox_exec) = mu_ci_isolation::resolve_mu_sandbox_exec_bin() {
+                    let req_path = write_sandbox_launch_request_file(
+                        &sandbox_tmp,
+                        &execution_plan,
+                        &sandbox_cfg.proc_ai_thread_path,
+                        effective_policy.max_pids,
+                    )?;
+                    request_file = Some(req_path.clone());
+                    vec![
+                        sandbox_exec.into_os_string(),
+                        OsString::from("--request-file"),
+                        req_path.into_os_string(),
+                    ]
+                } else {
+                    execution_plan.argv.clone()
+                };
+            let systemd_args = build_canary_systemd_run_args(
+                &unit_name,
+                &canary_user,
+                &canary_group,
+                &allowed_cidrs,
+                effective_policy.max_memory_mb,
+                effective_policy.max_pids,
+                execution_plan.working_dir.as_deref(),
+                &execution_plan.env_overrides,
+                &wrapped_argv,
+            )?;
+            let mut cmd = tokio::process::Command::new("systemd-run");
+            cmd.args(&systemd_args);
+            cmd.kill_on_drop(true);
+            let outcome = match tokio::time::timeout(timeout, cmd.output()).await {
+                Ok(Ok(output)) => Ok(SandboxedCommandOutcome::Completed(output)),
+                Ok(Err(io_err)) => Err(AgentError::SandboxViolation(format!(
+                    "Failed to launch transient canary unit '{unit_name}': {io_err}"
+                ))),
+                Err(_) => {
+                    let _ = std::process::Command::new("systemctl")
+                        .args([
+                            "--system",
+                            "--no-ask-password",
+                            "stop",
+                            &format!("{unit_name}.service"),
+                        ])
+                        .output();
+                    Ok(SandboxedCommandOutcome::TimedOut)
+                }
+            };
+            if let Some(req_path) = request_file {
+                let _ = fs::remove_file(req_path);
+            }
+            outcome
+        } else {
+            run_prepared_sandbox_command(&sandbox, &execution_plan, timeout).await
+        };
         let duration_ms = started.elapsed().as_millis() as u64;
 
         if let Some(creds_dir) = staged_creds_dir {
@@ -3345,5 +3605,222 @@ Max locked memory         8388608              8388608              bytes
                 "Self-upgrade Landlock plan must grant execute on {required}"
             );
         }
+    }
+
+    #[test]
+    fn test_build_canary_systemd_run_args_enforces_uid_drop_and_egress() {
+        let env = BTreeMap::from([(
+            "TMPDIR".to_string(),
+            "/srv/mucd/.it-staging/tmp".to_string(),
+        )]);
+        let req_path = "/srv/mucd/.it-staging/test/.sandbox_tmp/.sandbox-req-123.json";
+        let argv = vec![
+            OsString::from("/usr/local/bin/mu-sandbox-exec"),
+            OsString::from("--request-file"),
+            OsString::from(req_path),
+        ];
+        let args = build_canary_systemd_run_args(
+            "mu-cd-canary-11111111-2222-3333-4444-555555555555",
+            DEFAULT_CANARY_USER,
+            DEFAULT_CANARY_GROUP,
+            &["127.0.0.1/32".to_string()],
+            512,
+            256,
+            Some(Path::new("/srv/mucd/.it-staging/test")),
+            &env,
+            &argv,
+        )
+        .unwrap();
+        let joined: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(joined.contains(&"--system".to_string()));
+        assert!(joined.contains(&"--slice=mu-ci-isolation.slice".to_string()));
+        assert!(joined.contains(&"User=mu-cd-canary".to_string()));
+        assert!(joined.contains(&"Group=mu-cd-canary".to_string()));
+        assert!(joined.contains(&"NoNewPrivileges=yes".to_string()));
+        assert!(joined.contains(&"IPAddressDeny=any".to_string()));
+        assert!(joined.contains(&"IPAddressAllow=127.0.0.1/32".to_string()));
+        assert!(joined.contains(&"MemoryMax=512M".to_string()));
+        assert!(joined.contains(&"MemorySwapMax=0".to_string()));
+        assert!(joined.contains(&"TasksMax=256".to_string()));
+        assert!(joined
+            .iter()
+            .any(|a| a.starts_with("InaccessiblePaths=/etc/mu-cd-agent")));
+        let sep_idx = joined.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            &joined[sep_idx + 1..],
+            &[
+                "/usr/local/bin/mu-sandbox-exec".to_string(),
+                "--request-file".to_string(),
+                req_path.to_string(),
+            ]
+        );
+
+        // Reject root canary identity
+        assert!(build_canary_systemd_run_args(
+            "mu-cd-canary-11111111-2222-3333-4444-555555555555",
+            "root",
+            DEFAULT_CANARY_GROUP,
+            &[],
+            512,
+            256,
+            None,
+            &env,
+            &argv,
+        )
+        .is_err());
+
+        // Reject wildcard IPAddressAllow
+        assert!(build_canary_systemd_run_args(
+            "mu-cd-canary-11111111-2222-3333-4444-555555555555",
+            DEFAULT_CANARY_USER,
+            DEFAULT_CANARY_GROUP,
+            &["0.0.0.0/0".to_string()],
+            512,
+            256,
+            None,
+            &env,
+            &argv,
+        )
+        .is_err());
+
+        // Reject invalid unit prefix
+        assert!(build_canary_systemd_run_args(
+            "sshd.service",
+            DEFAULT_CANARY_USER,
+            DEFAULT_CANARY_GROUP,
+            &[],
+            512,
+            256,
+            None,
+            &env,
+            &argv,
+        )
+        .is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_canary_staging_modes_and_negative_secret_isolation() {
+        let root = tempdir().unwrap();
+        let staging_parent = root.path().join(".it-staging");
+        let work_dir = staging_parent.join("dep-abc");
+        let sandbox_tmp = work_dir.join(".sandbox_tmp");
+        let cmd_path = work_dir.join("probe.sh");
+        let etc_dir = root.path().join("etc-mu-cd-agent");
+        let var_lib = root.path().join("var-lib-mu-cd-agent");
+
+        fs::create_dir_all(&sandbox_tmp).unwrap();
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::create_dir_all(&var_lib).unwrap();
+        fs::write(&cmd_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        ensure_dir_mode(&etc_dir, 0o700).unwrap();
+        ensure_dir_mode(&var_lib, 0o750).unwrap();
+
+        let _prepared = prepare_drop_uid_gid_paths(
+            &work_dir,
+            &cmd_path,
+            &sandbox_tmp,
+            &[],
+            Some((65_534, 65_534)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::metadata(&staging_parent).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(&work_dir).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(&sandbox_tmp).unwrap().permissions().mode() & 0o777,
+            0o770
+        );
+        assert_eq!(
+            fs::metadata(&etc_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Policy must fail closed when a task requests /etc/mu-cd-agent or /etc/muconde,
+        // and default canary policy must never grant writes outside .sandbox_tmp / /tmp.
+        let secret_cfg = ItSandboxConfig {
+            ro_mounts: vec![PathBuf::from("/etc/mu-cd-agent")],
+            ..Default::default()
+        };
+        assert!(
+            build_it_sandbox_plan(&work_dir, &[cmd_path.clone().into_os_string()], &secret_cfg)
+                .is_err(),
+            "Canary sandbox policy must reject requests for /etc/mu-cd-agent"
+        );
+
+        let (policy, _) = build_it_sandbox_plan(
+            &work_dir,
+            &[cmd_path.into_os_string()],
+            &ItSandboxConfig::default(),
+        )
+        .unwrap();
+        assert!(
+            !policy
+                .write_paths
+                .iter()
+                .any(|p| p.starts_with("/etc/mu-cd-agent") || p.starts_with("/etc/muconde")),
+            "Canary sandbox policy must deny writes to /etc/mu-cd-agent and /etc/muconde"
+        );
+        assert!(
+            !policy
+                .write_paths
+                .iter()
+                .any(|p| p.starts_with("/var/lib/mu-cd-agent")),
+            "Canary sandbox policy must deny writes to /var/lib/mu-cd-agent"
+        );
+        let canon_work = fs::canonicalize(&work_dir).unwrap();
+        let canon_tmp = fs::canonicalize(&sandbox_tmp).unwrap();
+        assert!(
+            !policy.write_paths.contains(&canon_work),
+            "Canary sandbox policy must deny writes directly into work_dir outside .sandbox_tmp"
+        );
+        assert!(
+            policy.write_paths.contains(&canon_tmp),
+            "Canary sandbox policy must allow writes inside .sandbox_tmp"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_write_sandbox_launch_request_file_mode_0600_and_roundtrip() {
+        let dir = tempdir().unwrap();
+        let sandbox_tmp = dir.path().join(".sandbox_tmp");
+        let cmd_path = dir.path().join("probe.sh");
+        fs::write(&cmd_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        ensure_dir_mode(&cmd_path, 0o755).unwrap();
+
+        let (_policy, mut plan) = build_it_sandbox_plan(
+            dir.path(),
+            &[cmd_path.into_os_string()],
+            &ItSandboxConfig::default(),
+        )
+        .unwrap();
+        plan.drop_uid_gid = Some((999, 999));
+
+        let req_path = write_sandbox_launch_request_file(
+            &sandbox_tmp,
+            &plan,
+            Path::new(DEFAULT_SET_AI_THREAD_PATH),
+            _policy.max_pids,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(&req_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let parsed: SandboxLaunchRequest =
+            serde_json::from_slice(&fs::read(&req_path).unwrap()).unwrap();
+        assert_eq!(parsed.drop_uid_gid, None);
+        assert_eq!(parsed.max_pids_rlimit, Some(_policy.max_pids));
+        let _ = fs::remove_file(&req_path);
     }
 }

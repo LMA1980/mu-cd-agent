@@ -6,10 +6,18 @@ description = "Node-level continuous delivery daemon executing atomic filesystem
 license = "AGPL-3.0-only"
 repository = "https://github.com/LMA1980/mu-cd-agent"
 
+[[bin]]
+name = "mu-cd-agent"
+path = "src/main.rs"
+
+[[bin]]
+name = "mu-cd-slot-actuate"
+path = "src/bin/mu_cd_slot_actuate.rs"
+
 [dependencies]
 mu-cd-ipc = { git = "https://github.com/LMA1980/mu-cd-ipc.git", branch = "main" }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
-mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "24aa275ced3a3a3b85dd5824466de25b198041a6" }
+mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "443d1484ab4f20ac1e33970b2c371dc43150f153" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util", "process", "net"] }
 tokio-rustls = "0.26"
 rustls = "0.23"

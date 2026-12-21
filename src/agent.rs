@@ -30,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio_rustls::TlsAcceptor;
 
+use crate::actuator::PolkitActuator;
 use crate::btrfs::{BtrfsManager, CommandRunner, SystemCommandRunner};
 use crate::error::AgentError;
 use crate::gate::{
@@ -221,8 +222,8 @@ impl EphemeralUnpackDir {
         {
             use std::os::unix::fs::PermissionsExt;
             let _ =
-                std::fs::set_permissions(&staging_parent, std::fs::Permissions::from_mode(0o755));
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+                std::fs::set_permissions(&staging_parent, std::fs::Permissions::from_mode(0o750));
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750));
         }
         Ok(Self(dir))
     }
@@ -773,6 +774,16 @@ pub fn pending_self_upgrade_path(muconde_root: &Path) -> PathBuf {
         .join(".pending_self_upgrade.json")
 }
 
+/// Resolves the persistent self-upgrade handoff path using `/var/lib/mu-cd-agent`
+/// when running in `Polkit` mode (under `ProtectSystem=strict` with `ReadWritePaths=/var/lib/mu-cd-agent`).
+fn effective_pending_self_upgrade_path(muconde_root: &Path, has_actuator: bool) -> PathBuf {
+    if has_actuator && is_production_cd_root(muconde_root) {
+        PathBuf::from("/var/lib/mu-cd-agent/.pending_self_upgrade.json")
+    } else {
+        pending_self_upgrade_path(muconde_root)
+    }
+}
+
 fn write_pending_self_upgrade_atomic(
     path: &Path,
     pending: &PendingSelfUpgrade,
@@ -902,6 +913,9 @@ enum SwapConnectionAction {
 /// Continuous delivery node agent running as a resident systemd daemon.
 pub struct MuConDeAgent {
     config: MuConDeAgentConfig,
+    runner: Arc<dyn CommandRunner>,
+    prober: Arc<dyn HealthProber>,
+    actuator: Option<Arc<PolkitActuator>>,
     btrfs_manager: Arc<BtrfsManager>,
     slot_manager: Arc<SlotManager>,
     watchdog_monitor: Arc<WatchdogMonitor>,
@@ -961,11 +975,11 @@ impl MuConDeAgent {
                 .with_cas_blobs_dir(config.cas_blobs_dir.clone())
                 .with_artifact_fetcher(artifact_fetcher.clone()),
         );
-        let slot_manager = Arc::new(SlotManager::new(&config.muconde_root, runner));
+        let slot_manager = Arc::new(SlotManager::new(&config.muconde_root, runner.clone()));
         let watchdog_monitor = Arc::new(WatchdogMonitor::new(
             &config.node_id,
             slot_manager.clone(),
-            prober,
+            prober.clone(),
         ));
         let telemetry_sink = Arc::new(MuObserveCollectorSink::new(config.collector_addr.clone()));
         let it_fetcher = Arc::new(artifact_fetcher);
@@ -973,6 +987,9 @@ impl MuConDeAgent {
 
         Self {
             config,
+            runner,
+            prober,
+            actuator: None,
             btrfs_manager,
             slot_manager,
             watchdog_monitor,
@@ -987,6 +1004,42 @@ impl MuConDeAgent {
             undelivered_report_notify: Arc::new(tokio::sync::Notify::new()),
             self_upgrade_failure_window: DEFAULT_SELF_UPGRADE_FAILURE_WINDOW,
         }
+    }
+
+    /// Configures privilege-split [`PolkitActuator`] delegation across `BtrfsManager`,
+    /// `SlotManager`, and `WatchdogMonitor`.
+    #[must_use]
+    pub fn with_actuator(mut self, actuator: Arc<PolkitActuator>) -> Self {
+        let artifact_fetcher = RegistryAndCasFetcher {
+            cas_dir: self.config.cas_blobs_dir.clone(),
+            registry_url: self.config.registry_url.clone(),
+            bundle_id: self.config.it_bundle_id.clone(),
+            bearer_token: self.config.registry_token.clone(),
+            tls_ca_path: self.config.tls_ca_path.clone(),
+            tls_cert_path: self.config.tls_cert_path.clone(),
+            tls_key_path: self.config.tls_key_path.clone(),
+        };
+        let btrfs_manager = Arc::new(
+            BtrfsManager::new(&self.config.muconde_root, self.runner.clone())
+                .with_actuator(Some(actuator.clone()))
+                .with_ab_rules(self.config.ab_rules.clone())
+                .with_cas_blobs_dir(self.config.cas_blobs_dir.clone())
+                .with_artifact_fetcher(artifact_fetcher),
+        );
+        let slot_manager = Arc::new(
+            SlotManager::new(&self.config.muconde_root, self.runner.clone())
+                .with_actuator(Some(actuator.clone())),
+        );
+        let watchdog_monitor = Arc::new(WatchdogMonitor::new(
+            &self.config.node_id,
+            slot_manager.clone(),
+            self.prober.clone(),
+        ));
+        self.actuator = Some(actuator);
+        self.btrfs_manager = btrfs_manager;
+        self.slot_manager = slot_manager;
+        self.watchdog_monitor = watchdog_monitor;
+        self
     }
 
     /// Overrides the brief report-delivery wait window prior to self-restart after a failed
@@ -1056,6 +1109,9 @@ impl MuConDeAgent {
     fn clone_for_connection(&self) -> Self {
         Self {
             config: self.config.clone(),
+            runner: self.runner.clone(),
+            prober: self.prober.clone(),
+            actuator: self.actuator.clone(),
             btrfs_manager: self.btrfs_manager.clone(),
             slot_manager: self.slot_manager.clone(),
             watchdog_monitor: self.watchdog_monitor.clone(),
@@ -2657,7 +2713,8 @@ impl MuConDeAgent {
             rollback_deployment: rollback_deployment.cloned(),
             created_epoch_ms: now_epoch_ms(),
         };
-        let handoff_path = pending_self_upgrade_path(&self.config.muconde_root);
+        let handoff_path =
+            effective_pending_self_upgrade_path(&self.config.muconde_root, self.actuator.is_some());
         write_pending_self_upgrade_atomic(&handoff_path, &pending)?;
 
         let swap_end_ns = now_unix_nano().max(swap_start_ns);
@@ -2694,7 +2751,8 @@ impl MuConDeAgent {
     }
 
     async fn spawn_pending_self_upgrade_if_present(&self) {
-        let handoff_path = pending_self_upgrade_path(&self.config.muconde_root);
+        let handoff_path =
+            effective_pending_self_upgrade_path(&self.config.muconde_root, self.actuator.is_some());
         let pending = match claim_pending_self_upgrade(&handoff_path) {
             Ok(Some(p)) => p,
             Ok(None) => return,
