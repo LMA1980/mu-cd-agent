@@ -101,6 +101,11 @@ fn build_agent_daemon_sandbox_spec_for_mode(
     };
     if actuator_mode == ActuatorMode::Direct {
         push_unique_path(&mut write_paths, config.muconde_root.clone());
+    } else {
+        push_unique_path(&mut write_paths, PathBuf::from("/srv/mucd/staging"));
+        push_unique_path(&mut write_paths, PathBuf::from("/srv/mucd/.it-staging"));
+        push_unique_path(&mut write_paths, config.muconde_root.join("staging"));
+        push_unique_path(&mut write_paths, config.muconde_root.join(".it-staging"));
     }
 
     let mut exec_paths = vec![
@@ -688,6 +693,12 @@ mod tests {
         assert!(polkit_spec
             .write_paths
             .contains(&PathBuf::from("/var/lib/mu-cd-agent")));
+        assert!(polkit_spec
+            .write_paths
+            .contains(&PathBuf::from("/srv/mucd/staging")));
+        assert!(polkit_spec
+            .write_paths
+            .contains(&PathBuf::from("/srv/mucd/.it-staging")));
         assert!(!polkit_spec
             .write_paths
             .contains(&PathBuf::from("/srv/mucd")));
