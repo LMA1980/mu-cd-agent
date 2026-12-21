@@ -17,7 +17,7 @@ path = "src/bin/mu_cd_slot_actuate.rs"
 [dependencies]
 mu-cd-ipc = { git = "https://github.com/LMA1980/mu-cd-ipc.git", branch = "main" }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
-mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "3a29b483dcf5614b29e8b9b6f111f3e8c80d2f89" }
+mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "443d1484ab4f20ac1e33970b2c371dc43150f153" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util", "process", "net"] }
 tokio-rustls = "0.26"
 rustls = "0.23"
