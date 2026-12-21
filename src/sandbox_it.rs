@@ -1809,15 +1809,18 @@ pub const DEFAULT_CANARY_SLICE: &str = DEFAULT_ISOLATION_SLICE;
 /// Builds validated `systemd-run --system` arguments for a `polkit`-gated transient canary unit
 /// wrapping `mu-sandbox-exec` (or target command), enforcing `User=mu-cd-canary`,
 /// `NoNewPrivileges=yes`, `IPAddressDeny=any`, allowlisted `IPAddressAllow=<cidr>`,
-/// bounded `MemoryMax`, `MemorySwapMax=0`, and `TasksMax <= 256`.
+/// bounded `MemoryMax`, `MemorySwapMax=0`, `TasksMax <= 256`, bounded `LimitMEMLOCK`,
+/// and validated `ReadWritePaths=-<working_dir>`.
 #[allow(clippy::too_many_arguments)]
-pub fn build_canary_systemd_run_args(
+pub fn build_canary_systemd_run_args_with_memlock(
     unit_name: &str,
     canary_user: &str,
     canary_group: &str,
     allowed_cidrs: &[String],
     max_memory_mb: u64,
     max_pids: u32,
+    memlock_bytes: u64,
+    include_set_ai_thread_inaccessible: bool,
     working_dir: Option<&Path>,
     env_overrides: &BTreeMap<String, String>,
     command_argv: &[OsString],
@@ -1849,8 +1852,19 @@ pub fn build_canary_systemd_run_args(
             "Cannot build transient canary unit with empty argv".to_string(),
         ));
     }
+    let max_memlock_bytes = MAX_K3_MEMLOCK_KB * 1024;
+    if memlock_bytes == 0 || memlock_bytes == u64::MAX || memlock_bytes > max_memlock_bytes {
+        return Err(AgentError::SandboxViolation(format!(
+            "Invalid LimitMEMLOCK {memlock_bytes} bytes: must be bounded within 1..={max_memlock_bytes}"
+        )));
+    }
     let bounded_pids = max_pids.clamp(1, MAX_IT_SANDBOX_PIDS);
     let bounded_mem_mb = max_memory_mb.max(64);
+    let inaccessible = if include_set_ai_thread_inaccessible {
+        "InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent -/proc/set_ai_thread"
+    } else {
+        "InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent"
+    };
 
     let mut args: Vec<OsString> = vec![
         OsString::from("--system"),
@@ -1873,7 +1887,7 @@ pub fn build_canary_systemd_run_args(
         OsString::from("-p"),
         OsString::from("ProtectHome=yes"),
         OsString::from("-p"),
-        OsString::from("InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent -/proc/set_ai_thread"),
+        OsString::from(inaccessible),
         OsString::from("-p"),
         OsString::from("IPAddressDeny=any"),
     ];
@@ -1901,10 +1915,45 @@ pub fn build_canary_systemd_run_args(
     args.push(OsString::from("MemorySwapMax=0"));
     args.push(OsString::from("-p"));
     args.push(OsString::from(format!("TasksMax={bounded_pids}")));
+    args.push(OsString::from("-p"));
+    args.push(OsString::from(format!("LimitMEMLOCK={memlock_bytes}")));
 
     if let Some(wd) = working_dir {
+        let clean_wd = normalize_clean_path(wd).ok_or_else(|| {
+            AgentError::SandboxViolation(format!(
+                "Transient canary WorkingDirectory '{}' must be a clean absolute path",
+                wd.display()
+            ))
+        })?;
+        let forbidden_rw = [
+            "/etc",
+            "/usr",
+            "/bin",
+            "/lib",
+            "/lib64",
+            "/var/lib/mu-cd-agent",
+        ];
+        if clean_wd == Path::new("/")
+            || forbidden_rw.iter().any(|p| clean_wd.starts_with(p))
+            || SENSITIVE_ETC_WRITE_PREFIXES
+                .iter()
+                .any(|p| clean_wd.starts_with(p))
+        {
+            return Err(AgentError::SandboxViolation(format!(
+                "Refusing writable transient canary WorkingDirectory '{}'",
+                clean_wd.display()
+            )));
+        }
         args.push(OsString::from("-p"));
-        args.push(OsString::from(format!("WorkingDirectory={}", wd.display())));
+        args.push(OsString::from(format!(
+            "WorkingDirectory={}",
+            clean_wd.display()
+        )));
+        args.push(OsString::from("-p"));
+        args.push(OsString::from(format!(
+            "ReadWritePaths=-{}",
+            clean_wd.display()
+        )));
     }
     for (k, v) in env_overrides {
         if !k.contains('\0') && !v.contains('\0') && !k.contains('=') {
@@ -1917,6 +1966,35 @@ pub fn build_canary_systemd_run_args(
         args.push(part.clone());
     }
     Ok(args)
+}
+
+/// Builds validated `systemd-run --system` arguments using [`DEFAULT_IT_MEMLOCK_KB`] and
+/// conditional `-/proc/set_ai_thread` masking based on host kernel procfs presence.
+#[allow(clippy::too_many_arguments)]
+pub fn build_canary_systemd_run_args(
+    unit_name: &str,
+    canary_user: &str,
+    canary_group: &str,
+    allowed_cidrs: &[String],
+    max_memory_mb: u64,
+    max_pids: u32,
+    working_dir: Option<&Path>,
+    env_overrides: &BTreeMap<String, String>,
+    command_argv: &[OsString],
+) -> Result<Vec<OsString>, AgentError> {
+    build_canary_systemd_run_args_with_memlock(
+        unit_name,
+        canary_user,
+        canary_group,
+        allowed_cidrs,
+        max_memory_mb,
+        max_pids,
+        DEFAULT_IT_MEMLOCK_KB * 1024,
+        Path::new(DEFAULT_SET_AI_THREAD_PATH).exists(),
+        working_dir,
+        env_overrides,
+        command_argv,
+    )
 }
 
 /// Checks whether a `polkit`-gated transient `systemd-run --system` launch is usable on this host.
@@ -2196,13 +2274,15 @@ impl SandboxedCommandExecutor for KernelSandboxedExecutor {
                 } else {
                     execution_plan.argv.clone()
                 };
-            let systemd_args = build_canary_systemd_run_args(
+            let systemd_args = build_canary_systemd_run_args_with_memlock(
                 &unit_name,
                 &canary_user,
                 &canary_group,
                 &allowed_cidrs,
                 effective_policy.max_memory_mb,
                 effective_policy.max_pids,
+                execution_plan.memlock_bytes,
+                Path::new(DEFAULT_SET_AI_THREAD_PATH).exists(),
                 execution_plan.working_dir.as_deref(),
                 &execution_plan.env_overrides,
                 &wrapped_argv,
@@ -3721,10 +3801,14 @@ Max locked memory         8388608              8388608              bytes
         assert!(joined.contains(&"MemoryMax=512M".to_string()));
         assert!(joined.contains(&"MemorySwapMax=0".to_string()));
         assert!(joined.contains(&"TasksMax=256".to_string()));
-        assert!(joined.contains(
-            &"InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent -/proc/set_ai_thread"
-                .to_string()
-        ));
+        assert!(joined.contains(&"LimitMEMLOCK=67108864".to_string()));
+        assert!(joined.contains(&"ReadWritePaths=-/srv/mucd/.it-staging/test".to_string()));
+        let expected_inaccessible = if Path::new(DEFAULT_SET_AI_THREAD_PATH).exists() {
+            "InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent -/proc/set_ai_thread"
+        } else {
+            "InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent"
+        };
+        assert!(joined.contains(&expected_inaccessible.to_string()));
         let sep_idx = joined.iter().position(|a| a == "--").unwrap();
         assert_eq!(
             &joined[sep_idx + 1..],
@@ -3734,6 +3818,83 @@ Max locked memory         8388608              8388608              bytes
                 req_path.to_string(),
             ]
         );
+
+        // Conditional set_ai_thread masking toggled explicitly
+        let without_ai: Vec<String> = build_canary_systemd_run_args_with_memlock(
+            "mu-cd-canary-11111111-2222-3333-4444-555555555555",
+            DEFAULT_CANARY_USER,
+            DEFAULT_CANARY_GROUP,
+            &[],
+            512,
+            256,
+            64 * 1024 * 1024,
+            false,
+            Some(Path::new("/srv/mucd/.it-staging/test")),
+            &env,
+            &argv,
+        )
+        .unwrap()
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(without_ai.contains(
+            &"InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent".to_string()
+        ));
+        assert!(!without_ai.iter().any(|a| a.contains("set_ai_thread")));
+
+        let with_ai: Vec<String> = build_canary_systemd_run_args_with_memlock(
+            "mu-cd-canary-11111111-2222-3333-4444-555555555555",
+            DEFAULT_CANARY_USER,
+            DEFAULT_CANARY_GROUP,
+            &[],
+            512,
+            256,
+            64 * 1024 * 1024,
+            true,
+            Some(Path::new("/srv/mucd/.it-staging/test")),
+            &env,
+            &argv,
+        )
+        .unwrap()
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert!(with_ai.contains(
+            &"InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent -/proc/set_ai_thread"
+                .to_string()
+        ));
+
+        // Reject invalid memlock bounds and sensitive writable working directories
+        for bad_memlock in [0u64, u64::MAX, MAX_K3_MEMLOCK_KB * 1024 + 1024] {
+            assert!(build_canary_systemd_run_args_with_memlock(
+                "mu-cd-canary-11111111-2222-3333-4444-555555555555",
+                DEFAULT_CANARY_USER,
+                DEFAULT_CANARY_GROUP,
+                &[],
+                512,
+                256,
+                bad_memlock,
+                false,
+                None,
+                &env,
+                &argv,
+            )
+            .is_err());
+        }
+        assert!(build_canary_systemd_run_args_with_memlock(
+            "mu-cd-canary-11111111-2222-3333-4444-555555555555",
+            DEFAULT_CANARY_USER,
+            DEFAULT_CANARY_GROUP,
+            &[],
+            512,
+            256,
+            64 * 1024 * 1024,
+            false,
+            Some(Path::new("/etc/mu-cd-canary")),
+            &env,
+            &argv,
+        )
+        .is_err());
 
         // Reject root canary identity
         assert!(build_canary_systemd_run_args(
