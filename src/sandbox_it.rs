@@ -1818,7 +1818,7 @@ pub fn build_canary_systemd_run_args(
         OsString::from("-p"),
         OsString::from("ProtectHome=yes"),
         OsString::from("-p"),
-        OsString::from("InaccessiblePaths=/etc/mu-cd-agent /etc/muconde /var/lib/mu-cd-agent -/proc/set_ai_thread"),
+        OsString::from("InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent -/proc/set_ai_thread"),
         OsString::from("-p"),
         OsString::from("IPAddressDeny=any"),
     ];
@@ -3645,9 +3645,10 @@ Max locked memory         8388608              8388608              bytes
         assert!(joined.contains(&"MemoryMax=512M".to_string()));
         assert!(joined.contains(&"MemorySwapMax=0".to_string()));
         assert!(joined.contains(&"TasksMax=256".to_string()));
-        assert!(joined
-            .iter()
-            .any(|a| a.starts_with("InaccessiblePaths=/etc/mu-cd-agent")));
+        assert!(joined.contains(
+            &"InaccessiblePaths=-/etc/mu-cd-agent -/etc/muconde -/var/lib/mu-cd-agent -/proc/set_ai_thread"
+                .to_string()
+        ));
         let sep_idx = joined.iter().position(|a| a == "--").unwrap();
         assert_eq!(
             &joined[sep_idx + 1..],
