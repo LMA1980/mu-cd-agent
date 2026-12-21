@@ -1870,6 +1870,10 @@ pub fn build_canary_systemd_run_args(
 pub(crate) fn can_use_transient_canary_unit() -> bool {
     #[cfg(target_os = "linux")]
     {
+        #[cfg(test)]
+        if running_inside_confined_sandbox() {
+            return false;
+        }
         if std::env::var("MU_CD_CANARY_SYSTEMD_RUN")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
@@ -3477,7 +3481,10 @@ allow_spacemit_ai_thread: false
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn test_wait_for_unix_sockets_ready_succeeds_after_delayed_bind() {
-        let dir = tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("s")
+            .tempdir_in("/tmp")
+            .unwrap_or_else(|_| tempdir().unwrap());
         let sock_path = dir.path().join("worker.sock");
         let bind_path = sock_path.clone();
 
