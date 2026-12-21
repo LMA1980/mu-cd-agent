@@ -1,45 +1,52 @@
 [Unit]
 Description=MuCD Node Continuous Delivery Agent Daemon
 Documentation=https://github.com/LMA1980/mu-cd-agent
-After=network-online.target
+After=network-online.target dbus.service polkit.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-# Runs as root to manage Btrfs subvolumes under /srv/mucd, atomic binary
-# installs into /usr/local/bin, static web assets under /var/www, and systemctl
-# unit restarts without sudoers wrappers.
-User=root
-Group=root
+User=mu-cd-agent
+Group=mu-cd-agent
 StateDirectory=mu-cd-agent
+StateDirectoryMode=0750
 WorkingDirectory=/var/lib/mu-cd-agent
 EnvironmentFile=/etc/mu-cd-agent/agent.env
+Environment=MU_CD_ACTUATOR_MODE=polkit
 ExecStart=/usr/local/bin/mu-cd-agent
 Restart=always
 RestartSec=5
 
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 
 Slice=mu-ci-isolation.slice
-Delegate=pids memory cpu cpuset io
 MemoryMax=2G
 TasksMax=512
 LimitMEMLOCK=67108864
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL
-ProtectKernelModules=yes
-ProtectKernelTunables=yes
-ProtectClock=yes
-LockPersonality=yes
-RestrictNamespaces=user mnt pid ipc uts net cgroup
+CapabilityBoundingSet=
+AmbientCapabilities=
 SELinuxContext=-system_u:system_r:mu_cd_agent_t:s0
 AppArmorProfile=-usr.local.bin.mu-cd-agent
 
-ReadWritePaths=/var/lib/mu-cd-agent -/srv/mucd -/srv/muconde /usr/local/bin -/var/www -/srv/www
-InaccessiblePaths=/etc/shadow
+ReadWritePaths=/var/lib/mu-cd-agent
+InaccessiblePaths=/etc/shadow -/proc/set_ai_thread
 
 [Install]
 WantedBy=multi-user.target

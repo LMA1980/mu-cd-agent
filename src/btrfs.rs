@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tar::{Archive, EntryType};
 use uuid::Uuid;
 
+use crate::actuator::{ActuationRequest, ActuatorOp, PolkitActuator};
 use crate::error::AgentError;
 use crate::manifest::AbRulesConfig;
 use crate::sandbox_it::{
@@ -258,19 +259,16 @@ pub(crate) fn resolve_default_cas_dir(is_dir: impl Fn(&Path) -> bool) -> Option<
 
 /// Returns ordered candidate git repository paths for static web asset staging, checking
 /// `/var/lib/mu-ci-worker/workspace/repos/...` before legacy `/var/lib/action-runner/workspace/repos/...`.
+/// Never references `/home/*` paths so `ProtectHome=yes` remains satisfied.
 pub(crate) fn static_web_repo_candidates(service: &str) -> &'static [&'static str] {
     match service {
         "muconsole" | "mu-console" => &[
-            "/home/lma1980/repository/mu-console",
             "/var/lib/mu-ci-worker/workspace/repos/LMA1980/mu-console",
             "/var/lib/action-runner/workspace/repos/LMA1980/mu-console",
-            "/home/lma1980/repository/MuConsole",
         ],
         "action-runner-web" | "mu-ci-web" => &[
-            "/home/lma1980/repository/mu-ci-web",
             "/var/lib/mu-ci-worker/workspace/repos/LMA1980/mu-ci-web",
             "/var/lib/action-runner/workspace/repos/LMA1980/mu-ci-web",
-            "/home/lma1980/repository/ActionRunner-web",
         ],
         _ => &[],
     }
@@ -629,6 +627,7 @@ pub struct PreparedStaging {
 pub struct BtrfsManager {
     root_dir: PathBuf,
     runner: Arc<dyn CommandRunner>,
+    actuator: Option<Arc<PolkitActuator>>,
     ab_rules: AbRulesConfig,
     cas_blobs_dir: Option<PathBuf>,
     artifact_fetcher: Option<RegistryAndCasFetcher>,
@@ -639,10 +638,18 @@ impl BtrfsManager {
         Self {
             root_dir: root_dir.into(),
             runner,
+            actuator: None,
             ab_rules: AbRulesConfig::default(),
             cas_blobs_dir: None,
             artifact_fetcher: None,
         }
+    }
+
+    /// Configures a privilege-split [`PolkitActuator`] used on production roots when running
+    /// unprivileged or with `MU_CD_ACTUATOR_MODE=polkit`.
+    pub fn with_actuator(mut self, actuator: Option<Arc<PolkitActuator>>) -> Self {
+        self.actuator = actuator;
+        self
     }
 
     /// Configures declarative [`AbRulesConfig`] snapshot and rollback rules.
@@ -764,6 +771,21 @@ impl BtrfsManager {
 
         let mut pruned = Vec::with_capacity(excess);
         for snap_name in ordered.into_iter().take(excess) {
+            if let Some(ref actuator) = self.actuator {
+                if is_production_cd_root(&self.root_dir) {
+                    let req = ActuationRequest::new(
+                        service,
+                        vec![ActuatorOp::BtrfsDelete {
+                            root: self.root_dir.to_string_lossy().into_owned(),
+                            target: format!("snapshots/{snap_name}"),
+                        }],
+                    );
+                    actuator.execute_request(&req)?;
+                    manifest.entries.retain(|entry| entry.name != snap_name);
+                    pruned.push(snap_name);
+                    continue;
+                }
+            }
             let snap_path = snapshots_dir.join(&snap_name);
             let snap_str = snap_path.to_str().unwrap_or("");
             let _ = self
@@ -816,7 +838,10 @@ impl BtrfsManager {
 
         let srv_dir = self.service_dir(service);
         let snapshots_dir = self.snapshots_dir(service);
-        fs::create_dir_all(&snapshots_dir)?;
+        let use_actuator = self.actuator.is_some() && is_production_cd_root(&self.root_dir);
+        if !use_actuator {
+            fs::create_dir_all(&snapshots_dir)?;
+        }
 
         let active_slot_before = read_active_slot_at(&srv_dir)?;
         let candidate_slot = match active_slot_before {
@@ -849,6 +874,57 @@ impl BtrfsManager {
             recorded_prev.unwrap_or_else(|| "initial".to_string())
         };
         let snap_tag = validate_snapshot_tag(&raw_snap_tag)?;
+
+        if let Some(ref actuator) = self.actuator {
+            if use_actuator {
+                if !candidate_binary_path.is_file() {
+                    return Err(AgentError::BundleVerification(format!(
+                        "Candidate artifact for service '{service}' does not exist at '{}'",
+                        candidate_binary_path.display()
+                    )));
+                }
+                let root_str = self.root_dir.to_string_lossy().into_owned();
+                let mut ops = Vec::new();
+                let mut snapshot_path = None;
+                if rules.btrfs_snapshots && source_slot_dir.exists() {
+                    let snap_name = format!("@snap-{snap_tag}");
+                    snapshot_path = Some(snapshots_dir.join(&snap_name));
+                    ops.push(ActuatorOp::BtrfsSnapshot {
+                        root: root_str.clone(),
+                        source_slot: snapshot_source_slot.as_str().to_string(),
+                        snapshot_name: snap_name,
+                        readonly: true,
+                        digest: Some(snap_tag.to_string()),
+                    });
+                }
+                ops.push(ActuatorOp::BtrfsCreate {
+                    root: root_str.clone(),
+                    slot: candidate_slot.as_str().to_string(),
+                });
+                let validated_sha = if validate_sha256_digest(digest).is_ok() {
+                    Some(digest.trim().to_ascii_lowercase())
+                } else {
+                    None
+                };
+                ops.push(ActuatorOp::StageBinary {
+                    root: root_str,
+                    slot: candidate_slot.as_str().to_string(),
+                    source_path: candidate_binary_path.to_string_lossy().into_owned(),
+                    dest_name: service.to_string(),
+                    sha256: validated_sha,
+                });
+                let req = ActuationRequest::new(service, ops);
+                actuator.execute_request(&req)?;
+                let target_binary = candidate_slot_dir.join("bin").join(service);
+                return Ok(PreparedStaging {
+                    active_slot_before,
+                    staged_slot: candidate_slot,
+                    staged_binary_path: target_binary,
+                    snapshot_path,
+                    pruned_snapshots: Vec::new(),
+                });
+            }
+        }
 
         // 1. Create read-only snapshot of active slot into snapshots/@snap-<prev_digest>
         let mut snapshot_path = None;
@@ -1713,7 +1789,9 @@ mod tests {
         );
 
         // Static web repo candidates prioritize mu-ci-worker workspace ahead of action-runner
+        // and never reference /home/* paths (ProtectHome=yes compatibility).
         let console_repos = static_web_repo_candidates("mu-console");
+        assert!(console_repos.iter().all(|p| !p.starts_with("/home/")));
         let ci_worker_idx = console_repos
             .iter()
             .position(|p| p.contains("/var/lib/mu-ci-worker/"))
@@ -1725,6 +1803,7 @@ mod tests {
         assert!(ci_worker_idx < action_runner_idx);
 
         let web_repos = static_web_repo_candidates("mu-ci-web");
+        assert!(web_repos.iter().all(|p| !p.starts_with("/home/")));
         let web_ci_idx = web_repos
             .iter()
             .position(|p| p.contains("/var/lib/mu-ci-worker/"))

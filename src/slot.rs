@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mu_cd_ipc::DeploymentSlot;
 
+use crate::actuator::{ActuationRequest, ActuatorOp, PolkitActuator};
 use crate::btrfs::{
     candidate_binary_names, candidate_systemd_units, is_static_web_service, validate_service_name,
     CommandRunner,
@@ -145,6 +146,7 @@ pub struct SelfUpgradeSwapReceipt {
 pub struct SlotManager {
     root_dir: PathBuf,
     runner: Arc<dyn CommandRunner>,
+    actuator: Option<Arc<PolkitActuator>>,
 }
 
 impl SlotManager {
@@ -152,7 +154,15 @@ impl SlotManager {
         Self {
             root_dir: root_dir.into(),
             runner,
+            actuator: None,
         }
+    }
+
+    /// Configures a privilege-split [`PolkitActuator`] used on production roots when running
+    /// unprivileged or with `MU_CD_ACTUATOR_MODE=polkit`.
+    pub fn with_actuator(mut self, actuator: Option<Arc<PolkitActuator>>) -> Self {
+        self.actuator = actuator;
+        self
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -291,6 +301,81 @@ impl SlotManager {
         validate_service_name(service)?;
 
         let srv_dir = self.service_dir(service);
+        let is_prod = is_production_cd_root(&self.root_dir);
+
+        if let Some(ref actuator) = self.actuator {
+            if is_prod {
+                let slot_dir = srv_dir.join(target_slot.as_str());
+                let root_str = self.root_dir.to_string_lossy().into_owned();
+                let mut ops = vec![ActuatorOp::AtomicSwapSymlink {
+                    root: root_str.clone(),
+                    target_slot: target_slot.as_str().to_string(),
+                }];
+                if is_static_web_service(service) {
+                    let web_root = resolve_web_root(service, deployment)?;
+                    ops.push(ActuatorOp::SyncStaticWeb {
+                        root: root_str,
+                        slot: target_slot.as_str().to_string(),
+                        web_root,
+                        sha256: None,
+                    });
+                } else if let Some(staged_bin) = find_staged_binary(&slot_dir, service, deployment)
+                {
+                    if let Ok(meta) = fs::metadata(&staged_bin) {
+                        if meta.len() > 0 {
+                            if let Some(dest_bin) =
+                                resolve_install_binary_path(service, deployment)?
+                            {
+                                let rel = staged_bin
+                                    .strip_prefix(&slot_dir)
+                                    .map_err(|_| {
+                                        AgentError::PathTraversal(format!(
+                                            "Staged binary '{}' escaped slot '{}'",
+                                            staged_bin.display(),
+                                            slot_dir.display()
+                                        ))
+                                    })?
+                                    .to_string_lossy()
+                                    .into_owned();
+                                ops.push(ActuatorOp::InstallBinary {
+                                    root: root_str,
+                                    slot: target_slot.as_str().to_string(),
+                                    staged_rel_path: rel,
+                                    dest_path: dest_bin,
+                                    sha256: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                let req = ActuationRequest::new(service, ops);
+                actuator.execute_request(&req)?;
+                if is_static_web_service(service) {
+                    if let Ok(out) = self
+                        .runner
+                        .run_command("systemctl", &["is-active", "--quiet", "nginx.service"])
+                    {
+                        if out.status == 0 {
+                            actuator.reload_nginx()?;
+                        }
+                    }
+                } else if !matches!(service, "muconde-agent" | "mu-cd-agent") {
+                    let restart_target =
+                        self.resolve_systemd_restart_target(service, deployment, cmd_systemd_unit)?;
+                    actuator.restart_unit(service, &restart_target)?;
+                }
+                let swapped_at_epoch_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                return Ok(SwapReceipt {
+                    service: service.to_string(),
+                    active_slot: target_slot,
+                    swapped_at_epoch_ms,
+                });
+            }
+        }
+
         fs::create_dir_all(&srv_dir)?;
 
         let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -307,7 +392,6 @@ impl SlotManager {
         }
 
         // 3. On production root (/srv/mucd or /srv/muconde), activate static web bundle or binary before restart
-        let is_prod = is_production_cd_root(&self.root_dir);
         if is_prod {
             let slot_dir = srv_dir.join(target_slot.as_str());
             if is_static_web_service(service) {
@@ -392,6 +476,66 @@ impl SlotManager {
         validate_service_name(service)?;
 
         let srv_dir = self.service_dir(service);
+        let slot_dir = srv_dir.join(target_slot.as_str());
+        let is_prod = is_production_cd_root(&self.root_dir);
+
+        if let Some(ref actuator) = self.actuator {
+            if is_prod {
+                let root_str = self.root_dir.to_string_lossy().into_owned();
+                let mut ops = vec![ActuatorOp::AtomicSwapSymlink {
+                    root: root_str.clone(),
+                    target_slot: target_slot.as_str().to_string(),
+                }];
+                let mut installed_binary_path = None;
+                if let Some(staged_bin) = find_staged_binary(&slot_dir, service, deployment) {
+                    if let Ok(meta) = fs::metadata(&staged_bin) {
+                        if meta.len() > 0 {
+                            if let Some(dest_bin) =
+                                resolve_install_binary_path(service, deployment)?
+                            {
+                                let rel = staged_bin
+                                    .strip_prefix(&slot_dir)
+                                    .map_err(|_| {
+                                        AgentError::PathTraversal(format!(
+                                            "Staged binary '{}' escaped slot '{}'",
+                                            staged_bin.display(),
+                                            slot_dir.display()
+                                        ))
+                                    })?
+                                    .to_string_lossy()
+                                    .into_owned();
+                                ops.push(ActuatorOp::InstallBinary {
+                                    root: root_str,
+                                    slot: target_slot.as_str().to_string(),
+                                    staged_rel_path: rel,
+                                    dest_path: dest_bin.clone(),
+                                    sha256: None,
+                                });
+                                installed_binary_path = Some(PathBuf::from(dest_bin));
+                            }
+                        }
+                    }
+                }
+                let req = ActuationRequest::new(service, ops);
+                actuator.execute_request(&req)?;
+                let resolved_unit =
+                    self.resolve_systemd_restart_target(service, deployment, cmd_systemd_unit)?;
+                let swapped_at_epoch_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                return Ok(SelfUpgradeSwapReceipt {
+                    receipt: SwapReceipt {
+                        service: service.to_string(),
+                        active_slot: target_slot,
+                        swapped_at_epoch_ms,
+                    },
+                    installed_binary_path,
+                    resolved_unit,
+                });
+            }
+        }
+
         fs::create_dir_all(&srv_dir)?;
 
         let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -404,8 +548,6 @@ impl SlotManager {
             return Err(AgentError::Io(e));
         }
 
-        let slot_dir = srv_dir.join(target_slot.as_str());
-        let is_prod = is_production_cd_root(&self.root_dir);
         let mut installed_binary_path = None;
 
         if let Some(staged_bin) = find_staged_binary(&slot_dir, service, deployment) {
@@ -490,6 +632,9 @@ impl SlotManager {
     /// Triggers a detached `systemctl restart --no-block <unit>` for self-upgrade handoff.
     pub fn run_systemctl_restart_no_block(&self, unit: &str) -> Result<(), AgentError> {
         validate_unit_name(unit)?;
+        if let Some(ref actuator) = self.actuator {
+            return actuator.restart_unit_no_block(unit);
+        }
         self.runner
             .run_command("systemctl", &["restart", "--no-block", unit])?;
         Ok(())

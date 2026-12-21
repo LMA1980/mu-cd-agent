@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod actuator;
 pub mod agent;
 pub mod btrfs;
 pub mod error;
@@ -13,6 +14,16 @@ pub mod sandbox_it;
 pub mod slot;
 pub mod telemetry;
 pub mod watchdog;
+
+pub use actuator::{
+    current_effective_uid, execute_request_file, execute_validated_request,
+    read_and_validate_request_file, resolve_actuator_mode, resolve_actuator_mode_with,
+    resolve_request_dir_with, validate_actuation_request, write_actuation_request_atomic,
+    ActuationRequest, ActuatorMode, ActuatorOp, PolkitActuator, ACTUATOR_MODE_ENV,
+    ACTUATOR_REQUEST_DIR_ENV, ACTUATOR_SCHEMA_VERSION, ACTUATOR_UNIT_PREFIX, ALLOWED_BIN_PREFIXES,
+    ALLOWED_CD_ROOTS, ALLOWED_WEB_ROOT_PREFIXES, DEFAULT_REQUEST_DIR, MAX_ACTUATOR_OPS,
+    MAX_ACTUATOR_REQUEST_BYTES,
+};
 
 pub use agent::{build_tls_server_config, send_it_progress, MuConDeAgent, MuConDeAgentConfig};
 pub use btrfs::{

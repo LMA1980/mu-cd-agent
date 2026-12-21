@@ -1,0 +1,71 @@
+// Restricts unprivileged mu-cd-agent to invoking strictly allowlisted
+// mu-cd-slot-actuate@<service>.service oneshot runs, mapped service restarts,
+// and nginx.service reloads without password prompts.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units" ||
+        subject.user !== "mu-cd-agent") {
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (!unit || !verb) {
+        return polkit.Result.NO;
+    }
+
+    var allowedServices = [
+        "action-runner",
+        "action-runner-worker",
+        "action-runner-controller",
+        "action-runner-web",
+        "muconsole",
+        "mu-console",
+        "mu-ci-web",
+        "muregist",
+        "muconde-agent",
+        "muconde-controller",
+        "muobserve",
+        "muobservectl",
+        "muobserve-collector",
+        "muobserve-sentinel",
+        "musentinel",
+        "model-runner",
+        "k3-manager",
+        "jero-manager",
+        "jero-engine",
+        "jero-worker",
+        "k3-worker",
+        "jero-kv-cache",
+        "k3-kv",
+        "mu-ci-worker",
+        "mu-ci-controller",
+        "mu-registry",
+        "mu-cd-agent",
+        "mu-cd-controller",
+        "mu-observable-hub",
+        "mu-observable-collector",
+        "mu-observable-sentinel",
+        "jero-runner"
+    ];
+
+    if (verb === "start" && unit.indexOf("mu-cd-slot-actuate@") === 0 && unit.slice(-8) === ".service") {
+        var instance = unit.slice("mu-cd-slot-actuate@".length, -8);
+        if (allowedServices.indexOf(instance) !== -1) {
+            return polkit.Result.YES;
+        }
+        return polkit.Result.NO;
+    }
+
+    if (verb === "reload" && unit === "nginx.service") {
+        return polkit.Result.YES;
+    }
+
+    if (verb === "restart" && unit.slice(-8) === ".service") {
+        var svc = unit.slice(0, -8);
+        if (allowedServices.indexOf(svc) !== -1) {
+            return polkit.Result.YES;
+        }
+    }
+
+    return polkit.Result.NOT_HANDLED;
+});

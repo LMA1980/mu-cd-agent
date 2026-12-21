@@ -1,0 +1,30 @@
+// Allows mu-cd-agent and CI worker daemons to launch and terminate isolated
+// transient systemd-run units strictly matching canary/sandbox naming prefixes.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units") {
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    var allowedUsers = ["mu-cd-agent", "mu-ci-worker", "action-runner"];
+    if (allowedUsers.indexOf(subject.user) === -1) {
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (!unit || !verb) {
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    var isTransientSandbox =
+        /^(mu-cd-canary|mu-ci-sandbox)-[0-9a-f-]+\.service$/.test(unit);
+    if (!isTransientSandbox) {
+        return polkit.Result.NOT_HANDLED;
+    }
+
+    if (verb === "start" || verb === "stop" || verb === "kill" || verb === "reset-failed") {
+        return polkit.Result.YES;
+    }
+
+    return polkit.Result.NO;
+});
