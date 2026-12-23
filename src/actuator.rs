@@ -199,6 +199,15 @@ pub enum ActuatorOp {
         #[serde(default)]
         sha256: Option<String>,
     },
+    /// Verify optional SHA-256 digest and extract a static web `.tar.gz` bundle into
+    /// `<root>/<service>/<slot>/dist` without following symlinks.
+    StageStaticWebArchive {
+        root: String,
+        slot: String,
+        source_path: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
     /// Atomically install `<root>/<service>/<slot>/<staged_rel_path>` into `/usr/local/bin/<mapped>`
     /// (or `/usr/bin/<mapped>`) with mode `0755`.
     InstallBinary {
@@ -502,6 +511,23 @@ pub fn validate_actuation_request(
                 }
                 validate_optional_sha256(sha256)?;
             }
+            ActuatorOp::StageStaticWebArchive {
+                root,
+                slot,
+                source_path,
+                sha256,
+            } => {
+                validate_cd_root(root)?;
+                validate_slot_name(slot)?;
+                validate_stage_source_path(source_path)?;
+                if !is_static_web_service(&req.service) {
+                    return Err(AgentError::ServiceNotAllowed(format!(
+                        "Service '{}' is not a static web service",
+                        req.service
+                    )));
+                }
+                validate_optional_sha256(sha256)?;
+            }
             ActuatorOp::InstallBinary {
                 root,
                 slot,
@@ -636,6 +662,32 @@ fn reject_symlink_path(path: &Path) -> Result<(), AgentError> {
                 path.display()
             )));
         }
+    }
+    Ok(())
+}
+
+fn write_artifact_digest_marker(slot_dir: &Path, digest: &str) -> Result<(), AgentError> {
+    let marker = slot_dir.join(ARTIFACT_DIGEST_MARKER);
+    let tmp = slot_dir.join(format!(".artifact_sha256.tmp.{}", Uuid::new_v4().simple()));
+    fs::write(&tmp, digest.as_bytes())?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+    if let Err(err) = fs::rename(&tmp, &marker) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AgentError::Io(err));
+    }
+    Ok(())
+}
+
+fn execute_stage_static_web_archive(
+    slot_dir: &Path,
+    source_path: &Path,
+    sha256: Option<&str>,
+) -> Result<(), AgentError> {
+    reject_symlink_path(source_path)?;
+    fs::create_dir_all(slot_dir)?;
+    crate::btrfs::stage_static_web_bundle_archive_to_slot(source_path, sha256, slot_dir)?;
+    if let Some(digest) = sha256 {
+        write_artifact_digest_marker(slot_dir, digest)?;
     }
     Ok(())
 }
@@ -888,16 +940,21 @@ pub fn execute_validated_request(
                     &["-m", "755", source_path, dest.to_str().unwrap_or("")],
                 )?;
                 if let Some(ref digest) = sha256 {
-                    let marker = slot_dir.join(ARTIFACT_DIGEST_MARKER);
-                    let tmp =
-                        slot_dir.join(format!(".artifact_sha256.tmp.{}", Uuid::new_v4().simple()));
-                    fs::write(&tmp, digest.as_bytes())?;
-                    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
-                    if let Err(err) = fs::rename(&tmp, &marker) {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(AgentError::Io(err));
-                    }
+                    write_artifact_digest_marker(&slot_dir, digest)?;
                 }
+            }
+            ActuatorOp::StageStaticWebArchive {
+                root,
+                slot,
+                source_path,
+                sha256,
+            } => {
+                let slot_dir = Path::new(root).join(&req.service).join(slot);
+                execute_stage_static_web_archive(
+                    &slot_dir,
+                    Path::new(source_path),
+                    sha256.as_deref(),
+                )?;
             }
             ActuatorOp::InstallBinary {
                 root,
@@ -1213,6 +1270,90 @@ mod tests {
             }],
         );
         assert!(validate_actuation_request(&bad_bench, "mu-bench").is_err());
+
+        let ok_stage_web = ActuationRequest::new(
+            "mu-bench",
+            vec![ActuatorOp::StageStaticWebArchive {
+                root: "/srv/mucd".to_string(),
+                slot: "@b".to_string(),
+                source_path: format!("/srv/mucd/staging/{}", "a".repeat(64)),
+                sha256: Some("a".repeat(64)),
+            }],
+        );
+        assert!(validate_actuation_request(&ok_stage_web, "mu-bench").is_ok());
+
+        let bad_stage_web_non_static = ActuationRequest::new(
+            "mu-registry",
+            vec![ActuatorOp::StageStaticWebArchive {
+                root: "/srv/mucd".to_string(),
+                slot: "@b".to_string(),
+                source_path: format!("/srv/mucd/staging/{}", "a".repeat(64)),
+                sha256: Some("a".repeat(64)),
+            }],
+        );
+        assert!(validate_actuation_request(&bad_stage_web_non_static, "mu-registry").is_err());
+
+        let bad_stage_web_src = ActuationRequest::new(
+            "mu-console",
+            vec![ActuatorOp::StageStaticWebArchive {
+                root: "/srv/mucd".to_string(),
+                slot: "@b".to_string(),
+                source_path: "/tmp/evil.tar.gz".to_string(),
+                sha256: Some("a".repeat(64)),
+            }],
+        );
+        assert!(validate_actuation_request(&bad_stage_web_src, "mu-console").is_err());
+
+        let bad_stage_web_sha = ActuationRequest::new(
+            "mu-console",
+            vec![ActuatorOp::StageStaticWebArchive {
+                root: "/srv/mucd".to_string(),
+                slot: "@b".to_string(),
+                source_path: "/srv/mucd/staging/archive.tar.gz".to_string(),
+                sha256: Some("bad-digest".to_string()),
+            }],
+        );
+        assert!(validate_actuation_request(&bad_stage_web_sha, "mu-console").is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_execute_stage_static_web_archive_extracts_records_marker_and_rejects_symlink() {
+        let temp = tempdir().unwrap();
+        let slot_dir = temp.path().join("mu-console/@b");
+        let (archive_bytes, archive_digest) = crate::sandbox_it::tests::build_test_tar_gz(&[
+            ("dist/index.html", b"<html>bench</html>", 0o644),
+            ("dist/assets/app.js", b"console.log('v0.1.2');", 0o644),
+        ]);
+        let archive_path = temp.path().join("bundle.tar.gz");
+        fs::write(&archive_path, &archive_bytes).unwrap();
+
+        execute_stage_static_web_archive(&slot_dir, &archive_path, Some(&archive_digest))
+            .expect("valid static web archive extracts and records digest marker");
+        assert_eq!(
+            fs::read_to_string(slot_dir.join("dist/index.html")).unwrap(),
+            "<html>bench</html>"
+        );
+        assert_eq!(
+            fs::read_to_string(slot_dir.join("dist/assets/app.js")).unwrap(),
+            "console.log('v0.1.2');"
+        );
+        assert_eq!(
+            fs::read_to_string(slot_dir.join(ARTIFACT_DIGEST_MARKER)).unwrap(),
+            archive_digest
+        );
+
+        let symlink_path = temp.path().join("bundle-link.tar.gz");
+        std::os::unix::fs::symlink(&archive_path, &symlink_path).unwrap();
+        let symlink_err =
+            execute_stage_static_web_archive(&slot_dir, &symlink_path, Some(&archive_digest))
+                .unwrap_err();
+        assert!(matches!(symlink_err, AgentError::PathTraversal(_)));
+
+        let mismatch_err =
+            execute_stage_static_web_archive(&slot_dir, &archive_path, Some(&"0".repeat(64)))
+                .unwrap_err();
+        assert!(matches!(mismatch_err, AgentError::BundleVerification(_)));
     }
 
     #[test]

@@ -605,11 +605,55 @@ impl RegistryAndCasFetcher {
         ];
 
         for candidate in candidates {
-            if candidate.is_file() {
-                let bytes = fs::read(&candidate)?;
-                verify_sha256_bytes(&bytes, digest)?;
-                return Ok(Some(bytes));
+            let meta = match fs::metadata(&candidate) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+                        && self.registry_url.is_some() =>
+                {
+                    tracing::debug!(
+                        path = %candidate.display(),
+                        digest = digest,
+                        error = %err,
+                        "Local CAS candidate unreadable; falling back to remote registry"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(AgentError::Io(err)),
+            };
+            if !meta.is_file() {
+                continue;
             }
+            let bytes = match fs::read(&candidate) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if self.registry_url.is_some() {
+                        tracing::debug!(
+                            path = %candidate.display(),
+                            digest = digest,
+                            error = %err,
+                            "Local CAS candidate disappeared before read; falling back to remote registry"
+                        );
+                    }
+                    continue;
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied
+                        && self.registry_url.is_some() =>
+                {
+                    tracing::debug!(
+                        path = %candidate.display(),
+                        digest = digest,
+                        error = %err,
+                        "Local CAS candidate read denied; falling back to remote registry"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(AgentError::Io(err)),
+            };
+            verify_sha256_bytes(&bytes, digest)?;
+            return Ok(Some(bytes));
         }
         Ok(None)
     }
@@ -3098,6 +3142,77 @@ profiles:
             .await
             .unwrap_err();
         assert!(matches!(missing_err, AgentError::BundleVerification(_)));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_local_cas_permission_denied_fallback_and_fail_closed_digest_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let payload = b"registry-fallback-payload".to_vec();
+        let digest = hex::encode(Sha256::digest(&payload));
+        let payload_srv = payload.clone();
+        let digest_srv = digest.clone();
+
+        let base_url = spawn_mock_registry_server(move |path| {
+            if path == format!("/api/v1/cas/blobs/sha256/{digest_srv}") {
+                (200, "application/octet-stream", payload_srv.clone())
+            } else {
+                (404, "text/plain", b"not found".to_vec())
+            }
+        })
+        .await;
+
+        let cas_dir = tempdir().unwrap();
+        let shard = cas_dir
+            .path()
+            .join("blobs")
+            .join("sha256")
+            .join(&digest[..2]);
+        fs::create_dir_all(&shard).unwrap();
+        let blob_path = shard.join(&digest);
+        fs::write(&blob_path, b"unreadable-or-corrupt").unwrap();
+
+        // 1. Tampered readable local CAS blob fails closed immediately even when registry_url is set.
+        let fetcher_with_reg = RegistryAndCasFetcher::default()
+            .with_cas_dir(cas_dir.path())
+            .with_registry_url(base_url.clone());
+        let mismatch = fetcher_with_reg
+            .fetch_candidate_artifact(&digest)
+            .await
+            .unwrap_err();
+        assert!(matches!(mismatch, AgentError::BundleVerification(_)));
+
+        // 2. When local CAS file is PermissionDenied (non-root), fall back to registry if configured,
+        //    and propagate Io(PermissionDenied) if registry_url is None.
+        let is_root = crate::actuator::current_effective_uid() == 0;
+        if !is_root {
+            fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o000)).unwrap();
+            let got = fetcher_with_reg
+                .fetch_candidate_artifact(&digest)
+                .await
+                .expect("PermissionDenied on local CAS must fall back to registry");
+            assert_eq!(got, payload);
+
+            let fetcher_no_reg = RegistryAndCasFetcher::default().with_cas_dir(cas_dir.path());
+            let err = fetcher_no_reg
+                .fetch_candidate_artifact(&digest)
+                .await
+                .unwrap_err();
+            fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                matches!(err, AgentError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied without registry_url, got {err:?}"
+            );
+        }
+
+        // 3. Missing local CAS blob falls back cleanly to registry.
+        let _ = fs::remove_file(&blob_path);
+        let got_after_remove = fetcher_with_reg
+            .fetch_candidate_artifact(&digest)
+            .await
+            .expect("NotFound on local CAS must fall back to registry");
+        assert_eq!(got_after_remove, payload);
     }
 
     #[test]

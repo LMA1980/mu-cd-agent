@@ -1,0 +1,86 @@
+#include <tunables/global>
+
+profile usr.local.bin.mu-cd-agent /usr/local/bin/mu-cd-agent flags=(attach_disconnected) {
+  #include <abstractions/base>
+  #include <abstractions/nameservice>
+  #include <abstractions/ssl_certs>
+
+  network inet stream,
+  network inet6 stream,
+  network unix stream,
+  network unix dgram,
+
+  /usr/local/bin/mu-cd-agent mr,
+  /usr/local/bin/mu-sandbox-exec rix,
+  /usr/bin/systemctl rix,
+  /usr/bin/systemd-run rix,
+  /usr/bin/busctl rix,
+  /usr/bin/git rix,
+  /bin/sh rix,
+  /usr/bin/sh rix,
+  /usr/bin/dash rix,
+  /usr/bin/env rix,
+  /usr/bin/id rix,
+  /usr/bin/mkdir rix,
+  /usr/bin/chmod rix,
+  /usr/bin/cp rix,
+  /usr/bin/mv rix,
+  /usr/bin/rm rix,
+  /usr/bin/install rix,
+  /usr/bin/tar rix,
+  /usr/lib/cargo/bin/coreutils/* rix,
+  /usr/bin/gnu{cp,mv,rm,install,tar} rix,
+
+  /usr/lib/** mr,
+  /usr/lib64/** mr,
+  /lib/** mr,
+  /lib64/** mr,
+
+  /etc/mu-cd-agent/** r,
+  /etc/mu-cd-canary/** r,
+  /etc/mu-ci-isolation/** r,
+  /etc/ssl/** r,
+  /etc/systemd/** r,
+  /etc/ld.so.cache r,
+  /etc/nsswitch.conf r,
+  /etc/passwd r,
+  /etc/group r,
+  /etc/hosts r,
+  /etc/resolv.conf r,
+  /etc/localtime r,
+
+  /var/lib/mu-cd-agent/ r,
+  /var/lib/mu-cd-agent/** rwk,
+
+  /srv/mucd/ r,
+  /srv/mucd/** r,
+  /srv/mucd/staging/ rw,
+  /srv/mucd/staging/** rwk,
+  /srv/mucd/.it-staging/ rw,
+  /srv/mucd/.it-staging/** rwk,
+
+  /srv/muconde/ r,
+  /srv/muconde/** r,
+  /srv/muconde/staging/ rw,
+  /srv/muconde/staging/** rwk,
+  /srv/muconde/.it-staging/ rw,
+  /srv/muconde/.it-staging/** rwk,
+
+  /run/dbus/system_bus_socket rw,
+  /run/systemd/** r,
+
+  /proc/self/** r,
+  /proc/sys/kernel/** r,
+  /proc/meminfo r,
+  /proc/cpuinfo r,
+  /proc/stat r,
+  /proc/filesystems r,
+  /proc/mounts r,
+  /sys/fs/cgroup/** r,
+  /sys/devices/system/cpu/** r,
+
+  owner /tmp/** rwk,
+
+  deny /etc/shadow r,
+  deny /proc/set_ai_thread w,
+}

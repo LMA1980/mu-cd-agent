@@ -52,9 +52,11 @@ fn build_agent_daemon_sandbox_spec_for_mode(
         PathBuf::from("/etc"),
         PathBuf::from("/proc"),
         PathBuf::from("/sys"),
-        PathBuf::from("/var/lib/mu-registry"),
-        PathBuf::from("/var/lib/muregist"),
     ];
+    if actuator_mode == ActuatorMode::Direct {
+        push_unique_path(&mut read_paths, PathBuf::from("/var/lib/mu-registry"));
+        push_unique_path(&mut read_paths, PathBuf::from("/var/lib/muregist"));
+    }
     if actuator_mode == ActuatorMode::Polkit {
         push_unique_path(&mut read_paths, PathBuf::from("/srv/mucd"));
         push_unique_path(&mut read_paths, PathBuf::from("/srv/muconde"));
@@ -686,10 +688,19 @@ mod tests {
         assert!(spec.write_paths.contains(&PathBuf::from("/sys/fs/cgroup")));
         assert!(spec
             .read_paths
+            .contains(&PathBuf::from("/var/lib/mu-registry")));
+        assert!(spec
+            .read_paths
             .contains(&PathBuf::from("/var/lib/muregist")));
 
         let polkit_spec =
             build_agent_daemon_sandbox_spec_for_mode(&cfg, &|_| None, ActuatorMode::Polkit);
+        assert!(!polkit_spec
+            .read_paths
+            .contains(&PathBuf::from("/var/lib/mu-registry")));
+        assert!(!polkit_spec
+            .read_paths
+            .contains(&PathBuf::from("/var/lib/muregist")));
         assert!(polkit_spec
             .write_paths
             .contains(&PathBuf::from("/var/lib/mu-cd-agent")));
@@ -708,5 +719,16 @@ mod tests {
         assert!(!polkit_spec
             .write_paths
             .contains(&PathBuf::from("/sys/fs/cgroup")));
+
+        let mut cfg_explicit_cas = cfg.clone();
+        cfg_explicit_cas.cas_blobs_dir = Some(PathBuf::from("/srv/custom-cas"));
+        let polkit_explicit_cas = build_agent_daemon_sandbox_spec_for_mode(
+            &cfg_explicit_cas,
+            &|_| None,
+            ActuatorMode::Polkit,
+        );
+        assert!(polkit_explicit_cas
+            .read_paths
+            .contains(&PathBuf::from("/srv/custom-cas")));
     }
 }
