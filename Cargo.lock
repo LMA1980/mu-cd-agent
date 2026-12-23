@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "mu-cd-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "flate2",
@@ -1250,7 +1250,7 @@ dependencies = [
 [[package]]
 name = "mu-ci-isolation"
 version = "0.1.1"
-source = "git+https://github.com/LMA1980/mu-ci-isolation.git?rev=443d1484ab4f20ac1e33970b2c371dc43150f153#443d1484ab4f20ac1e33970b2c371dc43150f153"
+source = "git+https://github.com/LMA1980/mu-ci-isolation.git?rev=6a30b8f851578061acc104693e882e037c2ed450#6a30b8f851578061acc104693e882e037c2ed450"
 dependencies = [
  "landlock",
  "libc",

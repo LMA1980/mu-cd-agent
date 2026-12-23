@@ -21,6 +21,7 @@ polkit.addRule(function(action, subject) {
         "muconsole",
         "mu-console",
         "mu-ci-web",
+        "mu-bench",
         "muregist",
         "muconde-agent",
         "muconde-controller",

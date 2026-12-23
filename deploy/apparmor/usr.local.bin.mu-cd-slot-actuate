@@ -1,0 +1,66 @@
+#include <tunables/global>
+
+profile usr.local.bin.mu-cd-slot-actuate /usr/local/bin/mu-cd-slot-actuate flags=(attach_disconnected) {
+  #include <abstractions/base>
+
+  capability sys_admin,
+  capability chown,
+  capability dac_override,
+  capability fowner,
+  capability fsetid,
+
+  network unix stream,
+  network unix dgram,
+
+  /usr/local/bin/mu-cd-slot-actuate mr,
+  /usr/bin/btrfs rix,
+  /sbin/btrfs rix,
+  /usr/bin/install rix,
+  /usr/bin/cp rix,
+  /usr/bin/mv rix,
+  /usr/bin/rm rix,
+  /usr/bin/tar rix,
+  /usr/lib/cargo/bin/coreutils/* rix,
+  /usr/bin/gnu{cp,mv,rm,install,tar} rix,
+
+  /usr/lib/** mr,
+  /usr/lib64/** mr,
+  /lib/** mr,
+  /lib64/** mr,
+
+  /etc/ld.so.cache r,
+  /etc/nsswitch.conf r,
+  /etc/passwd r,
+  /etc/group r,
+  /etc/localtime r,
+
+  /var/lib/mu-cd-agent/requests/ rw,
+  /var/lib/mu-cd-agent/requests/** rw,
+  /var/lib/mu-registry/** r,
+  /var/lib/muregist/** r,
+
+  /srv/mucd/ rw,
+  /srv/mucd/** rwk,
+  /srv/muconde/ rw,
+  /srv/muconde/** rwk,
+
+  /srv/www/ rw,
+  /srv/www/** rwk,
+  /var/www/ rw,
+  /var/www/** rwk,
+
+  /usr/local/bin/ rw,
+  /usr/local/bin/** rwk,
+  /usr/bin/ r,
+  /usr/bin/** r,
+
+  /proc/self/** r,
+  /proc/mounts r,
+  /proc/filesystems r,
+  /dev/btrfs-control rw,
+
+  owner /tmp/** rwk,
+
+  deny /etc/shadow r,
+  deny /proc/set_ai_thread w,
+}

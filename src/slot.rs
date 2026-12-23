@@ -202,6 +202,43 @@ impl SlotManager {
         self.rollback_to_prior_slot_with_deployment(service, preferred_restore, None, None)
     }
 
+    fn restore_slot_snapshot(
+        &self,
+        service: &str,
+        restore_slot: Slot,
+        required: bool,
+    ) -> Result<(), AgentError> {
+        let srv_dir = self.service_dir(service);
+        if let Some(ref actuator) = self.actuator {
+            if is_production_cd_root(&self.root_dir) {
+                if let Some(req) = build_restore_snapshot_request(
+                    &self.root_dir,
+                    &srv_dir,
+                    service,
+                    restore_slot,
+                    required,
+                )? {
+                    actuator.execute_request(&req)?;
+                }
+                return Ok(());
+            }
+        }
+        if required {
+            crate::btrfs::restore_slot_from_latest_snapshot(
+                &srv_dir,
+                restore_slot,
+                self.runner.as_ref(),
+            )?;
+        } else {
+            crate::btrfs::restore_slot_from_latest_snapshot_if_available(
+                &srv_dir,
+                restore_slot,
+                self.runner.as_ref(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Rolls back atomically to `preferred_restore` while honoring declarative [`DeploymentConfig`]
     /// overrides (suppressing `systemctl restart` for static web bundles and resolving canonical
     /// systemd unit aliases for daemons).
@@ -227,11 +264,7 @@ impl SlotManager {
         let srv_dir = self.service_dir(service);
         let slot_dir = srv_dir.join(restore_slot.as_str());
         if !slot_dir.exists() {
-            crate::btrfs::restore_slot_from_latest_snapshot_if_available(
-                &srv_dir,
-                restore_slot,
-                self.runner.as_ref(),
-            )?;
+            self.restore_slot_snapshot(service, restore_slot, false)?;
         }
 
         let resolved_manifest = if deployment.is_none() {
@@ -259,11 +292,7 @@ impl SlotManager {
         validate_service_name(service)?;
         let srv_dir = self.service_dir(service);
         let slot_dir = srv_dir.join(restore_slot.as_str());
-        crate::btrfs::restore_slot_from_latest_snapshot(
-            &srv_dir,
-            restore_slot,
-            self.runner.as_ref(),
-        )?;
+        self.restore_slot_snapshot(service, restore_slot, true)?;
         let resolved_manifest = load_deployment_from_dirs(&[&slot_dir, &srv_dir, &self.root_dir])?;
         self.atomic_swap_active_slot_with_deployment(
             service,
@@ -609,11 +638,7 @@ impl SlotManager {
         let srv_dir = self.service_dir(service);
         let slot_dir = srv_dir.join(restore_slot.as_str());
         if !slot_dir.exists() {
-            crate::btrfs::restore_slot_from_latest_snapshot_if_available(
-                &srv_dir,
-                restore_slot,
-                self.runner.as_ref(),
-            )?;
+            self.restore_slot_snapshot(service, restore_slot, false)?;
         }
         let resolved_manifest = if deployment.is_none() {
             load_deployment_from_dirs(&[&slot_dir, &srv_dir, &self.root_dir])?
@@ -693,6 +718,44 @@ impl SlotManager {
             .next()
             .unwrap_or_else(|| format!("{service}.service")))
     }
+}
+
+fn build_restore_snapshot_request(
+    root_dir: &Path,
+    srv_dir: &Path,
+    service: &str,
+    restore_slot: Slot,
+    required: bool,
+) -> Result<Option<ActuationRequest>, AgentError> {
+    let Some(snapshot_path) = crate::btrfs::find_latest_snapshot_for_slot(srv_dir, restore_slot)?
+    else {
+        if required {
+            return Err(AgentError::Slot(format!(
+                "No read-only Btrfs snapshot available in {} for slot {}",
+                srv_dir.join("snapshots").display(),
+                restore_slot.as_str()
+            )));
+        }
+        return Ok(None);
+    };
+    let snapshot_name = snapshot_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            AgentError::Slot(format!(
+                "Invalid snapshot directory name '{}'",
+                snapshot_path.display()
+            ))
+        })?
+        .to_string();
+    Ok(Some(ActuationRequest::new(
+        service,
+        vec![ActuatorOp::BtrfsRestoreSnapshot {
+            root: root_dir.to_string_lossy().into_owned(),
+            snapshot_name,
+            target_slot: restore_slot.as_str().to_string(),
+        }],
+    )))
 }
 
 fn load_deployment_from_dirs(dirs: &[&Path]) -> Result<Option<DeploymentConfig>, AgentError> {
@@ -1304,5 +1367,60 @@ mod tests {
             .iter()
             .map(|c| c.join(" "))
             .any(|c| c.starts_with("systemctl restart --no-block ")));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_build_restore_snapshot_request_emits_btrfs_restore_op_and_respects_required() {
+        let dir = tempdir().unwrap();
+        let srv_dir = dir.path().join("mu-registry");
+        let snaps_dir = srv_dir.join("snapshots");
+        fs::create_dir_all(&snaps_dir).unwrap();
+
+        // Missing snapshot: Ok(None) when optional, Err(Slot) when required.
+        assert!(build_restore_snapshot_request(
+            Path::new("/srv/mucd"),
+            &srv_dir,
+            "mu-registry",
+            Slot::A,
+            false,
+        )
+        .unwrap()
+        .is_none());
+        let missing_err = build_restore_snapshot_request(
+            Path::new("/srv/mucd"),
+            &srv_dir,
+            "mu-registry",
+            Slot::A,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(missing_err, AgentError::Slot(_)));
+
+        // Present snapshot emits validated ActuatorOp::BtrfsRestoreSnapshot.
+        fs::create_dir_all(snaps_dir.join("@snap-prev123")).unwrap();
+        fs::write(
+            snaps_dir.join(".retention.json"),
+            r#"{"next_seq":1,"entries":[{"name":"@snap-prev123","slot":"@a","digest":"prev123","seq":1}]}"#,
+        )
+        .unwrap();
+        let req = build_restore_snapshot_request(
+            Path::new("/srv/mucd"),
+            &srv_dir,
+            "mu-registry",
+            Slot::A,
+            true,
+        )
+        .unwrap()
+        .expect("expected BtrfsRestoreSnapshot request");
+        assert!(crate::actuator::validate_actuation_request(&req, "mu-registry").is_ok());
+        assert_eq!(
+            req.ops,
+            vec![ActuatorOp::BtrfsRestoreSnapshot {
+                root: "/srv/mucd".to_string(),
+                snapshot_name: "@snap-prev123".to_string(),
+                target_slot: "@a".to_string(),
+            }]
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "mu-cd-agent"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Node-level continuous delivery daemon executing atomic filesystem operations, dual A/B root subvolume switching, health probes, and autonomous watchdog rollbacks"
 license = "AGPL-3.0-only"
@@ -17,7 +17,7 @@ path = "src/bin/mu_cd_slot_actuate.rs"
 [dependencies]
 mu-cd-ipc = { git = "https://github.com/LMA1980/mu-cd-ipc.git", branch = "main" }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
-mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "443d1484ab4f20ac1e33970b2c371dc43150f153" }
+mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "6a30b8f851578061acc104693e882e037c2ed450" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util", "process", "net"] }
 tokio-rustls = "0.26"
 rustls = "0.23"

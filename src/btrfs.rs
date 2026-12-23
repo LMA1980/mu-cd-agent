@@ -540,7 +540,7 @@ fn ordered_snapshot_names(snapshots_dir: &Path, manifest: &SnapshotManifest) -> 
     items.into_iter().map(|(_, _, name)| name).collect()
 }
 
-fn find_latest_snapshot_for_slot(
+pub(crate) fn find_latest_snapshot_for_slot(
     service_dir: &Path,
     restore_slot: Slot,
 ) -> Result<Option<PathBuf>, AgentError> {
@@ -618,6 +618,174 @@ fn restore_slot_from_snapshot(
     Ok(())
 }
 
+/// Safely verifies and extracts a static web `.tar.gz` bundle into `slot_dir/dist`.
+pub(crate) fn stage_static_web_bundle_archive_to_slot(
+    archive_path: &Path,
+    expected_sha256: Option<&str>,
+    slot_dir: &Path,
+) -> Result<(), AgentError> {
+    let archive_bytes = fs::read(archive_path)?;
+    if let Some(expected) = expected_sha256 {
+        verify_sha256_bytes(&archive_bytes, expected)?;
+    }
+
+    let staging_dir = slot_dir.join(format!(
+        "{STATIC_WEB_ARCHIVE_STAGING_DIR}-{}",
+        Uuid::new_v4()
+    ));
+    fs::create_dir_all(&staging_dir)?;
+
+    let unpack_result = (|| -> Result<(), AgentError> {
+        let gz = GzDecoder::new(&archive_bytes[..]);
+        let mut archive = Archive::new(gz);
+        let mut total_bytes: u64 = 0;
+        let mut file_count: usize = 0;
+
+        let entries = archive.entries().map_err(|e| {
+            AgentError::BundleVerification(format!(
+                "Invalid gzip tar static web archive '{}': {e}",
+                archive_path.display()
+            ))
+        })?;
+
+        for entry in entries {
+            let mut entry = entry.map_err(|e| {
+                AgentError::BundleVerification(format!(
+                    "Corrupt entry in static web archive '{}': {e}",
+                    archive_path.display()
+                ))
+            })?;
+            let entry_type = entry.header().entry_type();
+            if matches!(entry_type, EntryType::Symlink | EntryType::Link) {
+                return Err(AgentError::BundleVerification(
+                    "Static web archive must not contain symlinks or hardlinks".into(),
+                ));
+            }
+
+            let rel = entry.path().map_err(|e| {
+                AgentError::BundleVerification(format!("Invalid tar path entry: {e}"))
+            })?;
+            let clean_rel = sanitize_relative_path(&rel)?;
+            if clean_rel.as_os_str().is_empty() {
+                continue;
+            }
+
+            let dest = staging_dir.join(&clean_rel);
+            if entry_type.is_dir() {
+                fs::create_dir_all(&dest)?;
+            } else if entry_type.is_file() {
+                let size = entry.header().size().map_err(|e| {
+                    AgentError::BundleVerification(format!("Invalid archive entry size: {e}"))
+                })?;
+                total_bytes = total_bytes.saturating_add(size);
+                if total_bytes > MAX_STATIC_WEB_ARCHIVE_BYTES {
+                    return Err(AgentError::BundleVerification(format!(
+                        "Static web archive exceeds maximum unpacked size ({MAX_STATIC_WEB_ARCHIVE_BYTES} bytes)"
+                    )));
+                }
+                let mut buf = Vec::with_capacity(size.min(1024 * 1024) as usize);
+                entry.read_to_end(&mut buf)?;
+                write_file_atomic(&dest, &buf, 0o644)?;
+                file_count += 1;
+            } else {
+                return Err(AgentError::BundleVerification(format!(
+                    "Unsupported entry type {:?} in static web archive '{}'",
+                    entry_type,
+                    clean_rel.display()
+                )));
+            }
+        }
+
+        if file_count == 0 {
+            return Err(AgentError::BundleVerification(format!(
+                "Static web archive '{}' contained no regular files",
+                archive_path.display()
+            )));
+        }
+
+        let nested_dist = staging_dir.join("dist");
+        let single_top_level_dist = nested_dist.is_dir()
+            && fs::read_dir(&staging_dir)?
+                .filter_map(Result::ok)
+                .all(|e| e.file_name() == "dist");
+
+        let final_dist = slot_dir.join("dist");
+        if final_dist.exists() {
+            fs::remove_dir_all(&final_dist)?;
+        }
+        if single_top_level_dist {
+            fs::rename(&nested_dist, &final_dist)?;
+            let _ = fs::remove_dir_all(&staging_dir);
+        } else {
+            fs::rename(&staging_dir, &final_dist)?;
+        }
+        Ok(())
+    })();
+
+    if unpack_result.is_err() && staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir);
+    }
+    unpack_result
+}
+
+/// Builds the ordered [`ActuatorOp`] sequence for unprivileged `Polkit` slot staging.
+#[allow(clippy::too_many_arguments)]
+fn build_polkit_staging_ops(
+    root_dir: &Path,
+    service: &str,
+    snapshot_source_slot: Slot,
+    source_slot_exists: bool,
+    candidate_slot: Slot,
+    candidate_binary_path: &Path,
+    digest: &str,
+    snap_tag: &str,
+    snapshots_enabled: bool,
+) -> Result<(Vec<ActuatorOp>, Option<PathBuf>), AgentError> {
+    let root_str = root_dir.to_string_lossy().into_owned();
+    let mut ops = Vec::new();
+    let mut snapshot_path = None;
+    if snapshots_enabled && source_slot_exists {
+        let snap_name = format!("@snap-{snap_tag}");
+        snapshot_path = Some(root_dir.join(service).join("snapshots").join(&snap_name));
+        ops.push(ActuatorOp::BtrfsSnapshot {
+            root: root_str.clone(),
+            source_slot: snapshot_source_slot.as_str().to_string(),
+            snapshot_name: snap_name,
+            readonly: true,
+            digest: Some(snap_tag.to_string()),
+        });
+    }
+    ops.push(ActuatorOp::BtrfsCreate {
+        root: root_str.clone(),
+        slot: candidate_slot.as_str().to_string(),
+    });
+    let is_static_web = is_static_web_service(service);
+    let validated_sha = if is_static_web {
+        Some(validate_sha256_digest(digest)?)
+    } else if validate_sha256_digest(digest).is_ok() {
+        Some(digest.trim().to_ascii_lowercase())
+    } else {
+        None
+    };
+    let source_path = candidate_binary_path.to_string_lossy().into_owned();
+    ops.push(ActuatorOp::StageBinary {
+        root: root_str.clone(),
+        slot: candidate_slot.as_str().to_string(),
+        source_path: source_path.clone(),
+        dest_name: service.to_string(),
+        sha256: validated_sha.clone(),
+    });
+    if is_static_web {
+        ops.push(ActuatorOp::StageStaticWebArchive {
+            root: root_str,
+            slot: candidate_slot.as_str().to_string(),
+            source_path,
+            sha256: validated_sha,
+        });
+    }
+    Ok((ops, snapshot_path))
+}
+
 /// Receipt detailing a completed staging preparation pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedStaging {
@@ -676,8 +844,14 @@ impl BtrfsManager {
     }
 
     fn effective_artifact_fetcher(&self) -> Option<RegistryAndCasFetcher> {
+        let skip_default_cas = self.cas_blobs_dir.is_none()
+            && self.actuator.is_some()
+            && self
+                .artifact_fetcher
+                .as_ref()
+                .is_some_and(|f| f.registry_url.is_some());
         let fallback_cas = self.cas_blobs_dir.clone().or_else(|| {
-            if is_production_cd_root(&self.root_dir) {
+            if !skip_default_cas && is_production_cd_root(&self.root_dir) {
                 return resolve_default_cas_dir(|p| p.is_dir());
             }
             None
@@ -888,36 +1062,17 @@ impl BtrfsManager {
                         candidate_binary_path.display()
                     )));
                 }
-                let root_str = self.root_dir.to_string_lossy().into_owned();
-                let mut ops = Vec::new();
-                let mut snapshot_path = None;
-                if rules.btrfs_snapshots && source_slot_dir.exists() {
-                    let snap_name = format!("@snap-{snap_tag}");
-                    snapshot_path = Some(snapshots_dir.join(&snap_name));
-                    ops.push(ActuatorOp::BtrfsSnapshot {
-                        root: root_str.clone(),
-                        source_slot: snapshot_source_slot.as_str().to_string(),
-                        snapshot_name: snap_name,
-                        readonly: true,
-                        digest: Some(snap_tag.to_string()),
-                    });
-                }
-                ops.push(ActuatorOp::BtrfsCreate {
-                    root: root_str.clone(),
-                    slot: candidate_slot.as_str().to_string(),
-                });
-                let validated_sha = if validate_sha256_digest(digest).is_ok() {
-                    Some(digest.trim().to_ascii_lowercase())
-                } else {
-                    None
-                };
-                ops.push(ActuatorOp::StageBinary {
-                    root: root_str,
-                    slot: candidate_slot.as_str().to_string(),
-                    source_path: candidate_binary_path.to_string_lossy().into_owned(),
-                    dest_name: service.to_string(),
-                    sha256: validated_sha,
-                });
+                let (ops, snapshot_path) = build_polkit_staging_ops(
+                    &self.root_dir,
+                    service,
+                    snapshot_source_slot,
+                    source_slot_dir.exists(),
+                    candidate_slot,
+                    candidate_binary_path,
+                    digest,
+                    snap_tag,
+                    rules.btrfs_snapshots,
+                )?;
                 let req = ActuationRequest::new(service, ops);
                 actuator.execute_request(&req)?;
                 let target_binary = candidate_slot_dir.join("bin").join(service);
@@ -1063,108 +1218,7 @@ impl BtrfsManager {
         expected_sha256: Option<&str>,
         slot_dir: &Path,
     ) -> Result<(), AgentError> {
-        let archive_bytes = fs::read(archive_path)?;
-        if let Some(expected) = expected_sha256 {
-            verify_sha256_bytes(&archive_bytes, expected)?;
-        }
-
-        let staging_dir = slot_dir.join(format!(
-            "{STATIC_WEB_ARCHIVE_STAGING_DIR}-{}",
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&staging_dir)?;
-
-        let unpack_result = (|| -> Result<(), AgentError> {
-            let gz = GzDecoder::new(&archive_bytes[..]);
-            let mut archive = Archive::new(gz);
-            let mut total_bytes: u64 = 0;
-            let mut file_count: usize = 0;
-
-            let entries = archive.entries().map_err(|e| {
-                AgentError::BundleVerification(format!(
-                    "Invalid gzip tar static web archive '{}': {e}",
-                    archive_path.display()
-                ))
-            })?;
-
-            for entry in entries {
-                let mut entry = entry.map_err(|e| {
-                    AgentError::BundleVerification(format!(
-                        "Corrupt entry in static web archive '{}': {e}",
-                        archive_path.display()
-                    ))
-                })?;
-                let entry_type = entry.header().entry_type();
-                if matches!(entry_type, EntryType::Symlink | EntryType::Link) {
-                    return Err(AgentError::BundleVerification(
-                        "Static web archive must not contain symlinks or hardlinks".into(),
-                    ));
-                }
-
-                let rel = entry.path().map_err(|e| {
-                    AgentError::BundleVerification(format!("Invalid tar path entry: {e}"))
-                })?;
-                let clean_rel = sanitize_relative_path(&rel)?;
-                if clean_rel.as_os_str().is_empty() {
-                    continue;
-                }
-
-                let dest = staging_dir.join(&clean_rel);
-                if entry_type.is_dir() {
-                    fs::create_dir_all(&dest)?;
-                } else if entry_type.is_file() {
-                    let size = entry.header().size().map_err(|e| {
-                        AgentError::BundleVerification(format!("Invalid archive entry size: {e}"))
-                    })?;
-                    total_bytes = total_bytes.saturating_add(size);
-                    if total_bytes > MAX_STATIC_WEB_ARCHIVE_BYTES {
-                        return Err(AgentError::BundleVerification(format!(
-                            "Static web archive exceeds maximum unpacked size ({MAX_STATIC_WEB_ARCHIVE_BYTES} bytes)"
-                        )));
-                    }
-                    let mut buf = Vec::with_capacity(size.min(1024 * 1024) as usize);
-                    entry.read_to_end(&mut buf)?;
-                    write_file_atomic(&dest, &buf, 0o644)?;
-                    file_count += 1;
-                } else {
-                    return Err(AgentError::BundleVerification(format!(
-                        "Unsupported entry type {:?} in static web archive '{}'",
-                        entry_type,
-                        clean_rel.display()
-                    )));
-                }
-            }
-
-            if file_count == 0 {
-                return Err(AgentError::BundleVerification(format!(
-                    "Static web archive '{}' contained no regular files",
-                    archive_path.display()
-                )));
-            }
-
-            let nested_dist = staging_dir.join("dist");
-            let single_top_level_dist = nested_dist.is_dir()
-                && fs::read_dir(&staging_dir)?
-                    .filter_map(Result::ok)
-                    .all(|e| e.file_name() == "dist");
-
-            let final_dist = slot_dir.join("dist");
-            if final_dist.exists() {
-                fs::remove_dir_all(&final_dist)?;
-            }
-            if single_top_level_dist {
-                fs::rename(&nested_dist, &final_dist)?;
-                let _ = fs::remove_dir_all(&staging_dir);
-            } else {
-                fs::rename(&staging_dir, &final_dist)?;
-            }
-            Ok(())
-        })();
-
-        if unpack_result.is_err() && staging_dir.exists() {
-            let _ = fs::remove_dir_all(&staging_dir);
-        }
-        unpack_result
+        stage_static_web_bundle_archive_to_slot(archive_path, expected_sha256, slot_dir)
     }
 
     /// Synchronizes pinned static web frontend assets (`dist/`) into `slot_dir/dist` from a
@@ -2060,5 +2114,113 @@ mod tests {
             fs::read_to_string(slot_dir.join("dist/version.txt")).unwrap(),
             "v1-pinned"
         );
+    }
+
+    #[test]
+    fn test_effective_artifact_fetcher_skips_default_cas_in_polkit_mode_with_registry() {
+        let runner = Arc::new(MockCommandRunner::new(false));
+        let actuator = Arc::new(PolkitActuator::new("/var/lib/mu-cd-agent/requests", runner));
+        let reg_fetcher = RegistryAndCasFetcher::default()
+            .with_registry_url("https://registry.example.invalid:8444");
+
+        // Polkit mode + registry_url + no explicit cas_blobs_dir: never auto-inject default CAS root.
+        let polkit_mgr = BtrfsManager::new("/srv/mucd", Arc::new(MockCommandRunner::new(false)))
+            .with_actuator(Some(actuator.clone()))
+            .with_artifact_fetcher(reg_fetcher.clone());
+        let resolved = polkit_mgr.effective_artifact_fetcher().unwrap();
+        assert_eq!(
+            resolved.registry_url.as_deref(),
+            Some("https://registry.example.invalid:8444")
+        );
+        assert_eq!(resolved.cas_dir, None);
+
+        // Explicit cas_blobs_dir is preserved even in Polkit mode.
+        let polkit_explicit =
+            BtrfsManager::new("/srv/mucd", Arc::new(MockCommandRunner::new(false)))
+                .with_actuator(Some(actuator))
+                .with_cas_blobs_dir(Some(PathBuf::from("/srv/custom-cas")))
+                .with_artifact_fetcher(reg_fetcher);
+        assert_eq!(
+            polkit_explicit
+                .effective_artifact_fetcher()
+                .unwrap()
+                .cas_dir,
+            Some(PathBuf::from("/srv/custom-cas"))
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_prepare_staging_slot_polkit_emits_stage_static_web_archive_and_requires_sha256() {
+        let temp = tempdir().unwrap();
+        let req_dir = temp.path().join("requests");
+        let runner = Arc::new(MockCommandRunner::new(false));
+        let actuator = Arc::new(PolkitActuator::new(&req_dir, runner));
+        let btrfs = BtrfsManager::new("/srv/mucd", Arc::new(MockCommandRunner::new(false)))
+            .with_actuator(Some(actuator));
+
+        let (archive_bytes, archive_digest) = crate::sandbox_it::tests::build_test_tar_gz(&[(
+            "dist/index.html",
+            b"<html>ok</html>",
+            0o644,
+        )]);
+        let cand_archive = temp.path().join("mu-bench.tar.gz");
+        fs::write(&cand_archive, &archive_bytes).unwrap();
+
+        // Missing/invalid SHA-256 on production root static web service fails closed.
+        let err = btrfs
+            .prepare_staging_slot_with_rules(
+                "mu-bench",
+                &cand_archive,
+                "not-a-sha256",
+                "initial",
+                Some(Slot::B),
+                &AbRulesConfig::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, AgentError::BundleVerification(_)));
+
+        // Valid SHA-256 emits BtrfsCreate, StageBinary, then StageStaticWebArchive.
+        let staging_src = PathBuf::from(format!("/srv/mucd/staging/{archive_digest}"));
+        let (ops, snap_path) = build_polkit_staging_ops(
+            Path::new("/srv/mucd"),
+            "mu-bench",
+            Slot::A,
+            false,
+            Slot::B,
+            &staging_src,
+            &archive_digest,
+            "initial",
+            true,
+        )
+        .unwrap();
+        assert!(snap_path.is_none());
+        assert_eq!(
+            ops,
+            vec![
+                ActuatorOp::BtrfsCreate {
+                    root: "/srv/mucd".to_string(),
+                    slot: "@b".to_string(),
+                },
+                ActuatorOp::StageBinary {
+                    root: "/srv/mucd".to_string(),
+                    slot: "@b".to_string(),
+                    source_path: format!("/srv/mucd/staging/{archive_digest}"),
+                    dest_name: "mu-bench".to_string(),
+                    sha256: Some(archive_digest.clone()),
+                },
+                ActuatorOp::StageStaticWebArchive {
+                    root: "/srv/mucd".to_string(),
+                    slot: "@b".to_string(),
+                    source_path: format!("/srv/mucd/staging/{archive_digest}"),
+                    sha256: Some(archive_digest),
+                },
+            ]
+        );
+        assert!(crate::actuator::validate_actuation_request(
+            &ActuationRequest::new("mu-bench", ops),
+            "mu-bench"
+        )
+        .is_ok());
     }
 }
