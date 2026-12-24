@@ -1,6 +1,6 @@
 [package]
 name = "mu-cd-agent"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Node-level continuous delivery daemon executing atomic filesystem operations, dual A/B root subvolume switching, health probes, and autonomous watchdog rollbacks"
 license = "AGPL-3.0-only"
