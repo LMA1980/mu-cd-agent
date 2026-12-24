@@ -59,6 +59,16 @@ pub enum AgentError {
     #[error("Integration test bundle verification or unpack failed: {0}")]
     BundleVerification(String),
 
+    #[error(
+        "ELF architecture mismatch for service '{service}': expected '{expected_arch}', found '{found_arch}' (e_machine={e_machine})"
+    )]
+    ElfArchMismatch {
+        service: String,
+        expected_arch: String,
+        found_arch: String,
+        e_machine: u16,
+    },
+
     #[error("Kernel sandbox policy or execution violation: {0}")]
     SandboxViolation(String),
 

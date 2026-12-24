@@ -12,8 +12,8 @@ use mu_cd_ipc::DeploymentSlot;
 
 use crate::actuator::{ActuationRequest, ActuatorOp, PolkitActuator};
 use crate::btrfs::{
-    candidate_binary_names, candidate_systemd_units, is_static_web_service, validate_service_name,
-    CommandRunner,
+    candidate_binary_names, candidate_systemd_units, is_static_web_service,
+    validate_binary_elf_arch_for_host, validate_service_name, CommandRunner,
 };
 use crate::error::AgentError;
 use crate::manifest::{DeploymentConfig, MuCdManifest};
@@ -331,6 +331,13 @@ impl SlotManager {
 
         let srv_dir = self.service_dir(service);
         let is_prod = is_production_cd_root(&self.root_dir);
+
+        if !is_static_web_service(service) {
+            let slot_dir = srv_dir.join(target_slot.as_str());
+            if let Some(staged_bin) = find_staged_binary(&slot_dir, service, deployment) {
+                validate_binary_elf_arch_for_host(service, &staged_bin, true)?;
+            }
+        }
 
         if let Some(ref actuator) = self.actuator {
             if is_prod {

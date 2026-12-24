@@ -728,6 +728,100 @@ pub(crate) fn stage_static_web_bundle_archive_to_slot(
     unpack_result
 }
 
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const ELF_HEADER_MIN_LEN: usize = 20;
+const ELF_MACHINE_X86_64: u16 = 62;
+const ELF_MACHINE_AARCH64: u16 = 183;
+const ELF_MACHINE_RISCV64: u16 = 243;
+
+/// Returns the canonical architecture name for this agent binary's compiled target.
+pub fn compiled_host_elf_arch() -> Option<&'static str> {
+    if cfg!(target_arch = "x86_64") {
+        Some("x86_64")
+    } else if cfg!(target_arch = "aarch64") {
+        Some("aarch64")
+    } else if cfg!(target_arch = "riscv64") {
+        Some("riscv64")
+    } else {
+        None
+    }
+}
+
+fn elf_machine_name(e_machine: u16) -> Option<&'static str> {
+    match e_machine {
+        ELF_MACHINE_X86_64 => Some("x86_64"),
+        ELF_MACHINE_AARCH64 => Some("aarch64"),
+        ELF_MACHINE_RISCV64 => Some("riscv64"),
+        _ => None,
+    }
+}
+
+/// Validates an ELF header slice against `expected_arch`.
+///
+/// Non-ELF payloads (e.g., `#!` scripts or archives) and truncated `\x7fELF` headers shorter
+/// than 20 bytes are ignored. When `bytes` starts with `\x7fELF` and is at least 20 bytes long,
+/// the little-endian `u16` `e_machine` field at bytes `18..20` must match `expected_arch`.
+/// If `known_foreign_only` is `true`, only recognized foreign architectures (`62`, `183`, `243`)
+/// trigger [`AgentError::ElfArchMismatch`].
+pub(crate) fn validate_elf_arch_header(
+    service: &str,
+    bytes: &[u8],
+    expected_arch: &str,
+    known_foreign_only: bool,
+) -> Result<(), AgentError> {
+    if bytes.len() < ELF_HEADER_MIN_LEN || !bytes.starts_with(ELF_MAGIC) {
+        return Ok(());
+    }
+    let e_machine = u16::from_le_bytes([bytes[18], bytes[19]]);
+    let found_name = elf_machine_name(e_machine);
+    if found_name == Some(expected_arch) {
+        return Ok(());
+    }
+    if known_foreign_only && found_name.is_none() {
+        return Ok(());
+    }
+    let found_arch = found_name
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("unknown(e_machine={e_machine})"));
+    Err(AgentError::ElfArchMismatch {
+        service: service.to_string(),
+        expected_arch: expected_arch.to_string(),
+        found_arch,
+        e_machine,
+    })
+}
+
+/// Reads up to 20 bytes from `path` and checks its ELF `e_machine` against the compiled host arch.
+pub(crate) fn validate_binary_elf_arch_for_host(
+    service: &str,
+    path: &Path,
+    known_foreign_only: bool,
+) -> Result<(), AgentError> {
+    if is_static_web_service(service) {
+        return Ok(());
+    }
+    let Some(expected_arch) = compiled_host_elf_arch() else {
+        return Ok(());
+    };
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; ELF_HEADER_MIN_LEN];
+    let mut read_len = 0usize;
+    while read_len < ELF_HEADER_MIN_LEN {
+        match file.read(&mut header[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(AgentError::Io(e)),
+        }
+    }
+    validate_elf_arch_header(
+        service,
+        &header[..read_len],
+        expected_arch,
+        known_foreign_only,
+    )
+}
+
 /// Builds the ordered [`ActuatorOp`] sequence for unprivileged `Polkit` slot staging.
 #[allow(clippy::too_many_arguments)]
 fn build_polkit_staging_ops(
@@ -1053,6 +1147,10 @@ impl BtrfsManager {
             recorded_prev.unwrap_or_else(|| "initial".to_string())
         };
         let snap_tag = validate_snapshot_tag(&raw_snap_tag)?;
+
+        if !is_static_web_service(service) && candidate_binary_path.is_file() {
+            validate_binary_elf_arch_for_host(service, candidate_binary_path, false)?;
+        }
 
         if let Some(ref actuator) = self.actuator {
             if use_actuator {
@@ -2222,5 +2320,144 @@ mod tests {
             "mu-bench"
         )
         .is_ok());
+    }
+
+    fn make_elf_header(e_machine: u16) -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn test_validate_elf_arch_header_cases() {
+        let x86_elf = make_elf_header(ELF_MACHINE_X86_64);
+        let arm_elf = make_elf_header(ELF_MACHINE_AARCH64);
+        let rv_elf = make_elf_header(ELF_MACHINE_RISCV64);
+        let unknown_elf = make_elf_header(40); // EM_ARM (32-bit)
+
+        // Matching ELF for each supported architecture passes.
+        assert!(
+            validate_elf_arch_header("mu-observable-collector", &x86_elf, "x86_64", false).is_ok()
+        );
+        assert!(
+            validate_elf_arch_header("mu-observable-collector", &arm_elf, "aarch64", false).is_ok()
+        );
+        assert!(
+            validate_elf_arch_header("mu-observable-collector", &rv_elf, "riscv64", false).is_ok()
+        );
+
+        // Mismatched ELFs fail closed with AgentError::ElfArchMismatch.
+        let err_x86_on_rv =
+            validate_elf_arch_header("mu-observable-collector", &x86_elf, "riscv64", false)
+                .unwrap_err();
+        assert!(matches!(
+            err_x86_on_rv,
+            AgentError::ElfArchMismatch {
+                ref expected_arch,
+                ref found_arch,
+                e_machine: 62,
+                ..
+            } if expected_arch == "riscv64" && found_arch == "x86_64"
+        ));
+
+        let err_rv_on_x86 =
+            validate_elf_arch_header("mu-observable-collector", &rv_elf, "x86_64", false)
+                .unwrap_err();
+        assert!(matches!(
+            err_rv_on_x86,
+            AgentError::ElfArchMismatch {
+                ref expected_arch,
+                ref found_arch,
+                e_machine: 243,
+                ..
+            } if expected_arch == "x86_64" && found_arch == "riscv64"
+        ));
+
+        let err_arm_on_x86 =
+            validate_elf_arch_header("mu-observable-collector", &arm_elf, "x86_64", false)
+                .unwrap_err();
+        assert!(matches!(
+            err_arm_on_x86,
+            AgentError::ElfArchMismatch {
+                ref expected_arch,
+                ref found_arch,
+                e_machine: 183,
+                ..
+            } if expected_arch == "x86_64" && found_arch == "aarch64"
+        ));
+
+        // Unknown e_machine fails during staging (known_foreign_only = false), skipped in swap guard.
+        assert!(
+            validate_elf_arch_header("mu-observable-collector", &unknown_elf, "x86_64", false)
+                .is_err()
+        );
+        assert!(
+            validate_elf_arch_header("mu-observable-collector", &unknown_elf, "x86_64", true)
+                .is_ok()
+        );
+
+        // Short/truncated \x7fELF headers (< 20 bytes) and #! scripts are unaffected.
+        assert!(
+            validate_elf_arch_header("mu-observable-collector", b"\x7fELF", "x86_64", false)
+                .is_ok()
+        );
+        assert!(validate_elf_arch_header(
+            "mu-observable-collector",
+            b"\x7fELF123456789012345",
+            "riscv64",
+            false
+        )
+        .is_ok());
+        assert!(validate_elf_arch_header(
+            "mu-observable-collector",
+            b"#!/bin/sh\nexit 0\n",
+            "x86_64",
+            false
+        )
+        .is_ok());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_prepare_staging_slot_rejects_foreign_elf_before_snapshot_or_slot_mutation() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("mucd");
+        let service = "mu-observable-collector";
+        let srv_dir = root.join(service);
+        fs::create_dir_all(srv_dir.join("@a/bin")).unwrap();
+        let live_bin = srv_dir.join("@a/bin/mu-observable-collector");
+        fs::write(&live_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("@a", srv_dir.join("current")).unwrap();
+
+        let foreign_machine = if cfg!(target_arch = "x86_64") {
+            ELF_MACHINE_RISCV64
+        } else {
+            ELF_MACHINE_X86_64
+        };
+        let foreign_bin = temp.path().join("foreign-bin");
+        fs::write(&foreign_bin, make_elf_header(foreign_machine)).unwrap();
+
+        let runner = Arc::new(MockCommandRunner::new(true));
+        let mgr = BtrfsManager::new(&root, runner.clone());
+        let err = mgr
+            .prepare_staging_slot_with_rules(
+                service,
+                &foreign_bin,
+                "a".repeat(64).as_str(),
+                "initial",
+                Some(Slot::B),
+                &AbRulesConfig::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, AgentError::ElfArchMismatch { .. }));
+        assert!(
+            runner.recorded_calls().is_empty(),
+            "foreign ELF must be rejected before issuing btrfs or install commands"
+        );
+        assert!(!srv_dir.join("@b").exists());
     }
 }
